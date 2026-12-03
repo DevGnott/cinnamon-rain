@@ -94,6 +94,7 @@ static struct {
     unsigned frameNo;
     int curFps, moving;          // timer rate now (low when idle), drops sliding
     float idleT;                 // seconds nothing has moved
+    float dryT;                  // seconds without rain (roofs fold away)
     float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
     float flash, flashT;
@@ -1172,12 +1173,15 @@ static void on_realize(GtkGLArea *area, gpointer data) {
 }
 
 // ----------------------------------------------------------------- control --
+// Roofs only while it rains: they come out with the rain and fold away a
+// minute after it stopped, once their water has run off.
 static void update_roofs(float dt) {
+    S.dryT = S.rain > 0.005f ? 0.0f : S.dryT + dt;
     int n = 0;
     for (int i = 0; i < S.nroofs; i++) {
         Roof *r = &S.roofs[i];
-        r->appear += (r->gone ? -4.0f : 2.5f) * dt;
-        if (r->appear > 1.0f) r->appear = 1.0f;
+        int show = !r->gone && (S.dryT < 60.0f || roof_film(r) > 0.05f || r->wet[0] > 0.02f || r->wet[1] > 0.02f);
+        r->appear = CLAMP(r->appear + (show ? 2.5f : -4.0f) * dt, 0.0f, 1.0f);
         if (r->gone && r->appear <= 0.0f) continue;
         S.roofs[n++] = *r;
     }
@@ -1242,7 +1246,7 @@ static gboolean tick(gpointer d) {
     for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
     for (int i = 0; i < S.nroofs; i++) {
         Roof *r = &S.roofs[i];
-        busy |= r->gone || r->appear < 1.0f || r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f;
+        busy |= r->gone || (r->appear > 0.0f && r->appear < 1.0f) || r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f;
     }
     S.idleT = busy ? 0.0f : S.idleT + dt;
     int want = S.idleT > 2.0f ? 4 : S.fps;

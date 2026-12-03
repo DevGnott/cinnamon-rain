@@ -8,10 +8,11 @@ a small quick-settings desklet.
   from the inside, so the drops refract the wallpaper behind them.
 - **Desktop only or over all windows:** in the second mode the drops also lie
   over your windows.
-- **Roofs:** press `Super+U` to put a slim roof over the focused window (it
-  happens on its own for fullscreen windows). Rain collects on it, runs off
-  both ends, down the window's sides and falls from its bottom corners. The
-  window itself stays dry.
+- **Roofs:** while it rains, every window gets a slim roof (it folds away a
+  minute after the rain); `Super+U` takes it off or puts it back for the
+  focused window. Rain collects on it, runs off both ends, down the window's
+  sides and falls from its bottom corners. The window itself stays dry, and
+  a window in front hides the roofs behind it.
 - **Weather:** rain always, never, or at random: dry and rainy spells come and
   go, and amount, fog and wind drift slowly while it rains. With the anchor
   on they stay near your settings; with it off they wander freely, from
