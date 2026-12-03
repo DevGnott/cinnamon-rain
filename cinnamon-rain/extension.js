@@ -610,25 +610,21 @@ class PhysicsRain {
             let def = this._ctl.roofDefault && w.get_window_type() === Meta.WindowType.NORMAL;
             cand.push({ id, r, on: w.is_fullscreen() || (def !== this._ctl._roofed.has(id)), mine: this._ctl._roofed.has(id) });
         }
-        // The overlay is drawn over everything, so a default roof only goes on
-        // a window whose top and sides no window above it covers.
-        // ponytail: whole-window overlap test, not per-pixel clipping of roofs
-        let M = 20 * (global.ui_scale || 1);
+        // Windows go out bottom to top (the 16 topmost); each roof says which
+        // of them is its window, so the renderer hides roof and water where a
+        // window in front of it covers them.
+        let base = Math.max(0, cand.length - 16);
         cand.forEach((c, i) => {
-            if (!c.on) return;
-            let r = c.r, x0 = r.x - M, x1 = r.x + r.width + M, y0 = r.y - 3 * M, y1 = r.y + r.height;
-            let covered = cand.slice(i + 1).some(o => o.r.x < x1 && o.r.x + o.r.width > x0 && o.r.y < y1 && o.r.y + o.r.height > y0);
-            if (!covered || c.mine)
-                roofs.push(c.id + " " + r.x + " " + r.y + " " + r.width + " " + r.height);
+            if (c.on)
+                roofs.push(c.id + " " + c.r.x + " " + c.r.y + " " + c.r.width + " " + c.r.height + " " + (i - base));
         });
         // forget roofs of windows that were closed
         for (let id of this._ctl._roofed)
             if (!alive.has(id) && !global.get_window_actors().some(a => a.meta_window && a.meta_window.get_stable_sequence() === id))
                 this._ctl._roofed.delete(id);
-        wins.sort((a, b) => b.width * b.height - a.width * a.height);
-        let w16 = wins.slice(0, 16);
+        let w16 = wins.slice(-16);
         let msg = "WINS " + w16.length + w16.map(r => " " + r.x + " " + r.y + " " + r.width + " " + r.height).join("") + "\n" +
-                  "ROOFS " + roofs.slice(0, 16).length + roofs.slice(0, 16).map(s => " " + s).join("");
+                  "ROOFS " + roofs.slice(-16).length + roofs.slice(-16).map(s => " " + s).join("");
         if (msg !== this._lastMsg) {
             this._lastMsg = msg;
             this._send(msg);

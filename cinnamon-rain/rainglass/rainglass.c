@@ -21,8 +21,8 @@
 //   STORM <0|1> <dir -1|1>              storm clouds come in / move on
 //   BOLT <strength>                      lightning (in the clouds, sometimes a visible channel)
 //   LIGHT <day> <warm> <sun> <bow>       time of day, low warm sun, sunshine after rain, rainbow (0..1)
-//   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px)
-//   ROOFS <n> (<id> <x> <y> <w> <h>)*    windows that get a roof
+//   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px), bottom to top
+//   ROOFS <n> (<id> <x> <y> <w> <h> <z>)* windows that get a roof; z = index of its window in WINS
 // Exits when stdin closes, so it never outlives the extension.
 //
 // Build: see build.sh (gcc, gtk+-3.0, epoxy).
@@ -66,6 +66,7 @@ typedef struct {
     float water;            // water lying on the roof (sum of r^2)
     float wet[2];           // stream down the window's left/right side (0..1)
     float front[2];         // how far down the side it has run (0..1)
+    int z;                  // its window's place in S.wins (bottom to top); windows above hide it
 } Roof;
 
 typedef struct {
@@ -133,12 +134,21 @@ static float roof_film(const Roof *r) {
     return CLAMP(r->water / rest * 0.3f, 0.0f, 1.0f);
 }
 
+// is (x, y) covered by a window above stack place z?
+static int in_front(int z, float x, float y) {
+    for (int j = MAX(z + 1, 0); j < S.nwins; j++) {
+        float *w = &S.wins[j * 4];
+        if (x >= w[0] && y >= w[1] && x < w[0] + w[2] && y < w[1] + w[3]) return 1;
+    }
+    return 0;
+}
+
 // the dry zone of a roof: from its top down to the window's bottom edge
 static Roof *roof_covering(float x, float y) {
     for (int i = 0; i < S.nroofs; i++) {
         Roof *r = &S.roofs[i];
         if (r->gone || r->appear < 0.3f) continue;
-        if (x >= roof_x0(r) && x <= roof_x1(r) && y >= roof_top(r) && y <= r->y + r->h) return r;
+        if (x >= roof_x0(r) && x <= roof_x1(r) && y >= roof_top(r) && y <= r->y + r->h && !in_front(r->z, x, y)) return r;
     }
     return NULL;
 }
@@ -425,7 +435,8 @@ static const char *FS_OVER =
     "uniform float roofA[16];\n"      // extend animation 0..1
     "uniform int nroofs;\n"
     "uniform vec4 roofX[16];\n"      // film 0..1, left/right side wetness
-    "uniform vec2 roofF[16];\n"      // how far the side streams have run down
+    "uniform vec2 roofF[16];\n"
+    "uniform float roofZ[16];\n"      // its window's place in wins[] (bottom to top)      // how far the side streams have run down
     "uniform float t, wind;\n"
     "out vec4 o;\n"
     "float sdBox(vec2 p, vec2 c, vec2 hs, float r){ vec2 q = abs(p - c) - hs + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
@@ -460,6 +471,10 @@ static const char *FS_OVER =
     "    if (a <= 0.0) continue;\n"
     "    vec2 hs = vec2((w.z * 0.5 + OV) * a, RH * 0.5);\n"
     "    vec2 c = vec2(w.x + w.z * 0.5, w.y - RH * 0.5);\n"
+    // a window in front of this one hides its roof and water, pixel by pixel
+    "    bool hid = false;\n"
+    "    for (int j = 0; j < 16; j++) if (j < nwins && float(j) > roofZ[i]) { vec4 o = wins[j]; if (p.x >= o.x && p.y >= o.y && p.x < o.x + o.z && p.y < o.y + o.w) hid = true; }\n"
+    "    if (hid) continue;\n"
     // soft shadow on the window below
     "    float ds = sdBox(p, c + vec2(0.0, RH * 0.9), hs, RH * 0.5);\n"
     "    if (p.y > w.y) over(acc, vec3(0.0), 0.22 * a * (1.0 - smoothstep(0.0, 9.0 * px, ds)));\n"
@@ -1098,6 +1113,9 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         float rf2[MAX_ROOFS * 2] = { 0 };
         for (int i = 0; i < n; i++) { rf2[i * 2] = S.roofs[i].front[0]; rf2[i * 2 + 1] = S.roofs[i].front[1]; }
         glUniform2fv(glGetUniformLocation(p, "roofF"), MAX(n, 1), rf2);
+        float rz[MAX_ROOFS] = { 0 };
+        for (int i = 0; i < n; i++) rz[i] = (float)S.roofs[i].z;
+        glUniform1fv(glGetUniformLocation(p, "roofZ"), MAX(n, 1), rz);
         glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.t, 10000.0));
         glUniform1f(glGetUniformLocation(p, "wind"), S.windEff);
         glUniform4fv(glGetUniformLocation(p, "wins"), MAX(S.nwins, 1), S.wins);
@@ -1266,8 +1284,8 @@ static void parse_roofs(char **tok) {
     int n = MIN(atoi(tok[1] ? tok[1] : "0"), MAX_ROOFS);
     for (int i = 0; i < S.nroofs; i++) S.roofs[i].gone = 1;   // whatever isn't listed retracts
     int k = 2;
-    for (int i = 0; i < n; i++, k += 5) {
-        if (!tok[k] || !tok[k + 1] || !tok[k + 2] || !tok[k + 3] || !tok[k + 4]) break;
+    for (int i = 0; i < n; i++, k += 6) {
+        if (!tok[k] || !tok[k + 1] || !tok[k + 2] || !tok[k + 3] || !tok[k + 4] || !tok[k + 5]) break;
         int id = atoi(tok[k]);
         Roof *r = NULL;
         for (int j = 0; j < S.nroofs; j++) if (S.roofs[j].id == id) r = &S.roofs[j];
@@ -1283,6 +1301,7 @@ static void parse_roofs(char **tok) {
         r->y = (float)g_ascii_strtod(tok[k + 2], NULL);
         r->w = (float)g_ascii_strtod(tok[k + 3], NULL);
         r->h = (float)g_ascii_strtod(tok[k + 4], NULL);
+        r->z = atoi(tok[k + 5]);
     }
 }
 
