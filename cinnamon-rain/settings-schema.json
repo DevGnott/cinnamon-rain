@@ -46,6 +46,12 @@
     "default": 1.0,
     "description": "Rutsch-Geschwindigkeit"
   },
+  "ambilight": {
+    "type": "switch",
+    "default": true,
+    "description": "Ambilight: Fenster mit Video leuchten auf die Wand",
+    "tooltip": "Läuft in einem Fenster ein Video, strahlt es in den Farben seiner Bildränder weich auf das Hintergrundbild drumherum. Pausiert leuchtet es noch eine Weile nach."
+  },
   "roof-default": {
     "type": "switch",
     "default": true,

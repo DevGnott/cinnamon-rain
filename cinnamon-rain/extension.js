@@ -117,6 +117,7 @@ class Controller {
         this.settings.bind("weather-anchor", "weatherAnchor", null);
         this.settings.bind("daylight-mode", "daylightMode", () => this._weatherTick(false));
         this.settings.bind("latitude", "latitude", () => this._weatherTick(false));
+        this.settings.bind("ambilight", "ambilight", live);
         this.settings.bind("wind", "wind", () => { mine("wind"); live(); });
         this.settings.bind("wind-gusts", "windGusts", live);
         this._wx.level = this._wx.target = this.weather === "off" ? 0 : 1;
@@ -669,6 +670,7 @@ class PhysicsRain {
         this._send("CFG " + [c.rainNow.toFixed(3), c.rainSpeed, c.fogNow.toFixed(3), c.fps, global.ui_scale || 1, c.windNow.toFixed(3), c.gustsNow.toFixed(3)].join(" "));
         this._send("STORM " + (c._wx.storm ? 1 : 0) + " " + c._wx.dir);
         this._send("LIGHT " + c._wx.light.map(v => v.toFixed(3)).join(" "));
+        this._send("AMBI " + (c.ambilight ? 1 : 0));
     }
 
     onFullscreenChanged() {

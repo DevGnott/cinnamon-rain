@@ -29,6 +29,7 @@ a small quick-settings desklet.
   clouds and now and then a visible bolt. Thunder follows each flash.
 - **Wind** from either side, with gusts: slants the falling rain and pushes
   sliding drops sideways.
+- **Ambilight**: a window playing video lights up the wallpaper around it in the colours at the picture's edges; raindrops and fog catch the light.
 - **Rain sound** computed live from the weather: single drops in light rain, a dull rush in a downpour. Your own recordings can replace it.
 
 The settings and the desklet are in German.

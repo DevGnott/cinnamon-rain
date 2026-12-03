@@ -28,6 +28,8 @@
 // Build: see build.sh (gcc, gtk+-3.0, epoxy).
 
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
+#include <X11/extensions/Xrender.h>
 #include <epoxy/gl.h>
 #include <locale.h>
 #include <math.h>
@@ -114,6 +116,8 @@ static struct {
 
     Roof roofs[MAX_ROOFS]; int nroofs;
     float wins[MAX_WINS * 4]; int nwins;
+    int ambiOn, ambN;                   // ambilight: on, how many windows glow (max 2)
+    float ambR[8], ambC[192], ambA[6], ambL[2];   // their rects, 4x8 edge colours, average, strength
     float wind, gust, windEff;   // -1..1 setting, gustiness 0..1, current wind with gusts
     // storm clouds: they come in from one side along the top edge.
     // lead/trail: front and back edge, px measured from the side they come from
@@ -282,6 +286,7 @@ static const char *FS_FINAL =
     "uniform vec4 bolt;\n"          // x, seed, age, strength
     "uniform float boltVis;\n"
     "uniform sampler2D cloudTex;\n"
+    "uniform vec4 ambR[2]; uniform vec3 ambC[64]; uniform vec3 ambA[2]; uniform float ambL[2]; uniform int ambN;\n"
     "uniform vec4 light;\n"         // daylight, warm low sun, sunshine, rainbow
     "out vec4 o;\n"
     "float h1(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
@@ -326,6 +331,27 @@ static const char *FS_FINAL =
     "}\n"
     // storm clouds seen from below at the top of the view: a dark, layered base
     // with a ragged underside, thin and high at the front, thick behind it
+    // Ambilight: light from the edges of a window showing video falls on the
+    // wall behind it, in the colours at the picture's edges; soft and wide,
+    // mixing towards the picture's average further out
+    "vec3 ambSide(int i, int s, float t){ float f = clamp(t, 0.0, 1.0) * 7.0; int a = int(f); int b = min(a + 1, 7);\n"
+    "  return mix(ambC[i * 32 + s * 8 + a], ambC[i * 32 + s * 8 + b], f - float(a)); }\n"
+    "vec3 ambi(vec2 p){\n"
+    "  vec3 L = vec3(0.0);\n"
+    "  for (int i = 0; i < ambN; i++) {\n"
+    "    vec4 r = ambR[i];\n"
+    "    vec2 q = clamp(p, r.xy, r.xy + r.zw), o = p - q;\n"
+    "    float d = length(o);\n"
+    "    if (d < 0.5) continue;\n"
+    "    float S = 0.2 * min(r.z, r.w);\n"
+    "    float I = 0.8 / (1.0 + (d / S) * (d / S)) + 0.2 * exp(-d / (3.0 * S));\n"
+    "    vec2 u = (q - r.xy) / r.zw;\n"
+    "    float wt = max(-o.y, 0.0), wb = max(o.y, 0.0), wl = max(-o.x, 0.0), wr = max(o.x, 0.0);\n"
+    "    vec3 col = (ambSide(i, 0, u.x) * wt + ambSide(i, 1, u.x) * wb + ambSide(i, 2, u.y) * wl + ambSide(i, 3, u.y) * wr) / (wt + wb + wl + wr);\n"
+    "    L += mix(col, ambA[i], smoothstep(0.0, 3.0 * S, d)) * I * ambL[i];\n"
+    "  }\n"
+    "  return L;\n"
+    "}\n"
     "vec3 storm(vec2 p, vec3 c){\n"
     "  float H = res.y;\n"
     "  if (cl.x <= -0.5 * H) return c;\n"
@@ -386,7 +412,8 @@ static const char *FS_FINAL =
     "  float veil = clamp((rain - 3.0) * 0.07, 0.0, 0.22) * (0.5 + 0.8 * vn(vec2((p.x + p.y * slant) / res.y * 2.5 - t * 0.6, t * 0.05)));\n"
     "  c = mix(c, vec3(0.4, 0.43, 0.48) * (0.6 + 0.4 * dot(c, vec3(0.33))), veil);\n"
     "  c += vec3(0.55, 0.62, 0.72) * st * 0.22;\n"
-    "  return daylight(p, c);\n"
+    "  vec3 A = ambN > 0 ? ambi(p) : vec3(0.0);\n"     // the lit wall (also what drops show)
+    "  return daylight(p, c) + c * A * 1.5 + A * 0.1;\n"
     "}\n"
     "void main(){\n"
     "  vec2 p = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);\n"
@@ -425,6 +452,7 @@ static const char *FS_FINAL =
     "    inside += vec3(1.0, 0.96, 0.86) * light.z * light.x * 0.9 * pow(max(dot(n, vec2(-0.55, -0.83)), 0.0), 6.0) * smoothstep(0.55, 0.9, edge);\n"
 "    col = mix(bg, inside, water);\n"
     "  }\n"
+    "  if (ambN > 0) col += ambi(p) * f * 0.35;\n"       // fog on the pane scatters the light
     "  col += flash * 0.6;\n"
     "  o = vec4(col, 1.0);\n"
     "}\n";
@@ -1198,6 +1226,11 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glBindTexture(GL_TEXTURE_2D, v->texC);
         glUniform1i(glGetUniformLocation(p, "cloudTex"), 2);
         glUniform4fv(glGetUniformLocation(p, "light"), 1, S.lightShown);
+        glUniform1i(glGetUniformLocation(p, "ambN"), S.ambN);
+        glUniform4fv(glGetUniformLocation(p, "ambR"), 2, S.ambR);
+        glUniform3fv(glGetUniformLocation(p, "ambC"), 64, S.ambC);
+        glUniform3fv(glGetUniformLocation(p, "ambA"), 2, S.ambA);
+        glUniform1fv(glGetUniformLocation(p, "ambL"), 2, S.ambL);
     } else {
         float rr[MAX_ROOFS * 4], ra[MAX_ROOFS];
         int n = 0;
@@ -1321,6 +1354,140 @@ static void update_clouds(float dt) {
     S.bolt[2] += dt;
 }
 
+// ------------------------------------------------------------- ambilight --
+// Windows showing video light up the wall around them like an Ambilight TV.
+// Every big window is grabbed from the screen ~6x/s as a tiny thumbnail
+// (XRender scales it down in the X server). Cells that keep changing are
+// the video; their bounding box is the picture, and the colours along its
+// edges light the wallpaper around the window. Paused video glows on for
+// a while, then fades.
+#define TW 48
+#define TH 27
+typedef struct {
+    float x, y, w, h;
+    unsigned char prev[TW * TH * 3];
+    float motion[TW * TH];
+    int have;
+    float live, shown;                  // video detected 0..1, displayed glow
+    float bx0, by0, bx1, by1;           // the picture inside the window, in cells
+    float col[32][3], avg[3];           // top, bottom, left, right x 8 colours
+} Ambi;
+static Ambi amb[MAX_WINS], ambTmp[MAX_WINS];
+static Display *xd;
+static Picture rootPic, smallPic;
+static Pixmap smallPix;
+static double ambLast;
+
+static int ambi_grab(float x, float y, float w, float h, unsigned char *rgb) {
+    if (!xd) {
+        GdkDisplay *gd = gdk_display_get_default();
+        if (!GDK_IS_X11_DISPLAY(gd)) return 0;
+        xd = gdk_x11_display_get_xdisplay(gd);
+        int scr = DefaultScreen(xd);
+        Window root = RootWindow(xd, scr);
+        XRenderPictFormat *fmt = XRenderFindVisualFormat(xd, DefaultVisual(xd, scr));
+        XRenderPictureAttributes pa;
+        pa.subwindow_mode = IncludeInferiors;
+        rootPic = XRenderCreatePicture(xd, root, fmt, CPSubwindowMode, &pa);
+        smallPix = XCreatePixmap(xd, root, TW, TH, DefaultDepth(xd, scr));
+        smallPic = XRenderCreatePicture(xd, smallPix, fmt, 0, NULL);
+        XRenderSetPictureFilter(xd, rootPic, FilterBilinear, NULL, 0);
+    }
+    XTransform t = {{{ XDoubleToFixed(w / TW), 0, XDoubleToFixed(x) },
+                     { 0, XDoubleToFixed(h / TH), XDoubleToFixed(y) },
+                     { 0, 0, XDoubleToFixed(1.0) }}};
+    XRenderSetPictureTransform(xd, rootPic, &t);
+    XRenderComposite(xd, PictOpSrc, rootPic, None, smallPic, 0, 0, 0, 0, 0, 0, TW, TH);
+    XImage *im = XGetImage(xd, smallPix, 0, 0, TW, TH, AllPlanes, ZPixmap);
+    if (!im) return 0;
+    for (int j = 0; j < TH; j++) for (int i = 0; i < TW; i++) {
+        unsigned long px = XGetPixel(im, i, j);
+        unsigned char *o = rgb + (j * TW + i) * 3;
+        o[0] = (px >> 16) & 255; o[1] = (px >> 8) & 255; o[2] = px & 255;
+    }
+    XDestroyImage(im);
+    return 1;
+}
+
+// average colour of cells [x0,x1) x [y0,y1)
+static void ambi_avg(const unsigned char *rgb, int x0, int x1, int y0, int y1, float *out) {
+    float s[3] = { 0, 0, 0 }; int n = 0;
+    for (int j = MAX(y0, 0); j < MIN(y1, TH); j++) for (int i = MAX(x0, 0); i < MIN(x1, TW); i++, n++)
+        for (int c = 0; c < 3; c++) s[c] += rgb[(j * TW + i) * 3 + c];
+    for (int c = 0; c < 3; c++) out[c] = n ? s[c] / n / 255.0f : 0.0f;
+}
+
+static void update_ambi(float dt) {
+    int grab = S.ambiOn && S.t - ambLast > 0.16;
+    if (grab) ambLast = S.t;
+    for (int i = 0; i < S.nwins; i++) {
+        Ambi *a = &amb[i];
+        float *wr = &S.wins[i * 4];
+        unsigned char cur[TW * TH * 3];
+        if (!S.ambiOn) a->live = 0.0f;
+        else if (grab && wr[2] >= 320.0f && wr[3] >= 200.0f) {
+            GdkDisplay *gd = gdk_display_get_default();
+            gdk_x11_display_error_trap_push(gd);
+            int ok = ambi_grab(wr[0], wr[1], wr[2], wr[3], cur);
+            if (gdk_x11_display_error_trap_pop(gd)) ok = 0;
+            if (ok) {
+                int cnt = 0, x0 = TW, y0 = TH, x1 = -1, y1 = -1;
+                for (int c = 0; c < TW * TH; c++) {
+                    int d = abs(cur[c * 3] - a->prev[c * 3]) + abs(cur[c * 3 + 1] - a->prev[c * 3 + 1]) + abs(cur[c * 3 + 2] - a->prev[c * 3 + 2]);
+                    a->motion[c] = a->motion[c] * 0.85f + (a->have && d > 30 ? 0.15f : 0.0f);
+                    if (a->motion[c] > 0.45f) {        // keeps changing (~1 s): not a single scroll
+                        cnt++;
+                        x0 = MIN(x0, c % TW); x1 = MAX(x1, c % TW); y0 = MIN(y0, c / TW); y1 = MAX(y1, c / TW);
+                    }
+                }
+                memcpy(a->prev, cur, sizeof cur);
+                a->have = 1;
+                int video = cnt > TW * TH * 0.06f && (x1 - x0 + 1) * (y1 - y0 + 1) > TW * TH * 0.1f;
+                if (video) {
+                    float k = a->live > 0.0f ? 0.3f : 1.0f;
+                    a->bx0 += (x0 - a->bx0) * k; a->bx1 += (x1 + 1 - a->bx1) * k;
+                    a->by0 += (y0 - a->by0) * k; a->by1 += (y1 + 1 - a->by1) * k;
+                }
+                a->live = video ? MIN(1.0f, a->live + 0.16f / 3.0f) : MAX(0.0f, a->live - 0.16f / 20.0f);
+                if (a->live > 0.0f) {
+                    int X0 = (int)(a->bx0 + 0.5f), X1 = (int)(a->bx1 + 0.5f), Y0 = (int)(a->by0 + 0.5f), Y1 = (int)(a->by1 + 0.5f);
+                    float nc[3];
+                    for (int k = 0; k < 8; k++) {
+                        int cx0 = X0 + (X1 - X0) * k / 8, cx1 = MAX(cx0 + 1, X0 + (X1 - X0) * (k + 1) / 8);
+                        int cy0 = Y0 + (Y1 - Y0) * k / 8, cy1 = MAX(cy0 + 1, Y0 + (Y1 - Y0) * (k + 1) / 8);
+                        float *dst[4] = { a->col[k], a->col[8 + k], a->col[16 + k], a->col[24 + k] };
+                        int box[4][4] = { { cx0, cx1, Y0, Y0 + 2 }, { cx0, cx1, Y1 - 2, Y1 }, { X0, X0 + 2, cy0, cy1 }, { X1 - 2, X1, cy0, cy1 } };
+                        for (int sd = 0; sd < 4; sd++) {
+                            ambi_avg(cur, box[sd][0], box[sd][1], box[sd][2], box[sd][3], nc);
+                            for (int c = 0; c < 3; c++) dst[sd][c] += (nc[c] - dst[sd][c]) * 0.35f;
+                        }
+                    }
+                    ambi_avg(cur, X0, X1, Y0, Y1, nc);
+                    for (int c = 0; c < 3; c++) a->avg[c] += (nc[c] - a->avg[c]) * 0.35f;
+                }
+            }
+        }
+        a->shown += (a->live - a->shown) * MIN(1.0f, dt * 2.0f);
+    }
+    // the two brightest go to the shader
+    S.ambN = 0;
+    int first = -1;
+    for (int pick = 0; pick < 2; pick++) {
+        int best = -1;
+        for (int i = 0; i < S.nwins; i++)
+            if (i != first && amb[i].shown > 0.01f && (best < 0 || amb[i].shown > amb[best].shown))
+                best = i;
+        if (best < 0) break;
+        first = best;
+        int n = S.ambN++;
+        Ambi *a = &amb[best];
+        memcpy(&S.ambR[n * 4], &S.wins[best * 4], 4 * sizeof(float));
+        memcpy(&S.ambC[n * 96], a->col, sizeof a->col);
+        memcpy(&S.ambA[n * 3], a->avg, sizeof a->avg);
+        S.ambL[n] = a->shown;
+    }
+}
+
 static gboolean tick(gpointer d) {
     gint64 now = g_get_monotonic_time();
     float dt = S.lastUs ? (now - S.lastUs) / 1e6f : 0.016f;
@@ -1335,6 +1502,7 @@ static gboolean tick(gpointer d) {
         S.windEff = S.wind * (1.0f + S.gust * 0.7f * g);
         update_roofs(dt);
         update_clouds(dt);
+        update_ambi(dt);
         S.fogShown += (S.fog - S.fogShown) * MIN(1.0f, dt * 1.2f);
         for (int i = 0; i < 4; i++) S.lightShown[i] += (S.light[i] - S.lightShown[i]) * MIN(1.0f, dt * 0.25f);
         simulate(dt);
@@ -1352,7 +1520,7 @@ static gboolean tick(gpointer d) {
     // window below it, so above 20 fps it is drawn every second frame only.
     // When nothing moves (no rain, nothing sliding, no clouds, flashes, fades,
     // flowing roofs) the whole thing idles at 4 fps.
-    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f || S.nnodes > 0
+    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f || S.nnodes > 0 || S.ambN > 0
         || fabsf(S.fog - S.fogShown) > 0.003f;
     for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
     for (int i = 0; i < S.nroofs; i++) {
@@ -1392,6 +1560,20 @@ static void parse_wins(char **tok) {
         for (int j = 0; j < 4; j++) S.wins[i * 4 + j] = (float)g_ascii_strtod(tok[k + j], NULL);
         S.nwins++;
     }
+    // ambilight state follows its window (moved or resized a little)
+    int used[MAX_WINS] = { 0 };
+    for (int i = 0; i < S.nwins; i++) {
+        float *w = &S.wins[i * 4];
+        int best = -1; float bs = 1e9f;
+        for (int j = 0; j < oldn; j++) {
+            float *o = &old[j * 4];
+            float dp = fabsf(w[0] - o[0]) + fabsf(w[1] - o[1]), ds = fabsf(w[2] - o[2]) + fabsf(w[3] - o[3]);
+            if (!used[j] && (ds < 8.0f || dp + ds < 60.0f) && dp + 4.0f * ds < bs) { bs = dp + 4.0f * ds; best = j; }
+        }
+        if (best >= 0) { used[best] = 1; ambTmp[i] = amb[best]; if (bs > 0.0f) ambTmp[i].have = 0; }
+        else memset(&ambTmp[i], 0, sizeof ambTmp[i]);
+    }
+    memcpy(amb, ambTmp, sizeof amb);
     if (oldn != S.nwins || memcmp(old, S.wins, sizeof old)) wake();   // a window moved: the overlay follows
 }
 
@@ -1473,6 +1655,8 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "LIGHT") && g_strv_length(tok) >= 5) {
         for (int i = 0; i < 4; i++) S.light[i] = CLAMP((float)g_ascii_strtod(tok[i + 1], NULL), 0.0f, 1.0f);
+    } else if (tok[0] && !strcmp(tok[0], "AMBI") && tok[1]) {
+        S.ambiOn = atoi(tok[1]);
     } else if (tok[0] && !strcmp(tok[0], "WINS")) {
         parse_wins(tok);
     } else if (tok[0] && !strcmp(tok[0], "ROOFS")) {
