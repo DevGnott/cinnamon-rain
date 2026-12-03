@@ -460,9 +460,9 @@ static const char *FS_OVER =
     "          over(acc, vec3(0.03, 0.04, 0.06), m * 0.3);\n"
     "          over(acc, vec3(1.0), m * 0.4 * (1.0 - smoothstep(0.0, 0.8 * px, abs(p.x - x0 + hw * 0.4))));\n"
     "        }\n"
-    "        float G = 2600.0 * px, iv = mix(0.3, 0.05, wet);\n"
+    "        float G = 2600.0 * px, iv = wet < 1.0 ? mix(0.3, 0.05, wet) : mix(0.05, 0.022, min(wet - 1.0, 1.0));\n"
     "        float base = floor(t / iv);\n"
-    "        for (int j = 0; j < 28; j++) {\n"
+    "        for (int j = 0; j < 40; j++) {\n"
     "          float id = base - float(j);\n"
     "          float age = t - (id + 0.8 * hsh(id * 1.7 + sd)) * iv;\n"
     "          if (age < 0.0) continue;\n"
@@ -636,7 +636,9 @@ static void roof_water(float dt) {
         r->water -= flow;
         for (int e = 0; e < 2; e++) {
             // stream strength follows the flow; its front creeps downwards
-            float target = CLAMP(flow * 0.5f / MAX(dt, 1e-4f) / (40.0f * P * P), 0.0f, 1.0f);
+            // 0..1 in normal rain; a storm floods the roof and it can double
+            float amt = S.rain + 2.0f * S.rain * S.rain;
+            float target = CLAMP(flow * 0.5f / MAX(dt, 1e-4f) / (40.0f * P * P), 0.0f, 1.0f) * (1.0f + CLAMP((amt - 3.0f) / 3.0f, 0.0f, 1.0f));
             r->wet[e] += (target - r->wet[e]) * MIN(1.0f, dt * (target > r->wet[e] ? 0.6f : 0.12f));
             if (r->wet[e] > 0.03f) r->front[e] = MIN(1.0f, r->front[e] + dt * P * (300.0f + 500.0f * r->wet[e]) / MAX(r->h, 1.0f));
             else if (r->wet[e] < 0.01f) r->front[e] = 0.0f;
