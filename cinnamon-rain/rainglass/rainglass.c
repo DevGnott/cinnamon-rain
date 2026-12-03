@@ -22,6 +22,7 @@
 //   BOLT <strength>                      lightning (in the clouds, sometimes a visible channel)
 //   LIGHT <day> <warm> <sun> <bow>       time of day, low warm sun, sunshine after rain, rainbow (0..1)
 //   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px), bottom to top
+//   XIDS <n> (<xid> <cw> <ch>)*          the same windows' X ids and client sizes (for Ambilight)
 //   ROOFS <n> (<id> <x> <y> <w> <h> <z>)* windows that get a roof; z = index of its window in WINS
 // Exits when stdin closes, so it never outlives the extension.
 //
@@ -116,6 +117,7 @@ static struct {
 
     Roof roofs[MAX_ROOFS]; int nroofs;
     float wins[MAX_WINS * 4]; int nwins;
+    unsigned long xid[MAX_WINS]; int xw[MAX_WINS], xh[MAX_WINS];   // X window + client size per entry of wins
     int ambiOn, ambN;                   // ambilight: on, how many windows glow (max 2)
     float ambR[8], ambC[192], ambA[6], ambL[2];   // their rects, 4x8 edge colours, average, strength
     float wind, gust, windEff;   // -1..1 setting, gustiness 0..1, current wind with gusts
@@ -1374,11 +1376,13 @@ typedef struct {
 } Ambi;
 static Ambi amb[MAX_WINS], ambTmp[MAX_WINS];
 static Display *xd;
-static Picture rootPic, smallPic;
+static Picture smallPic;
 static Pixmap smallPix;
 static double ambLast;
 
-static int ambi_grab(float x, float y, float w, float h, unsigned char *rgb) {
+// The window's own content (not the screen: our drops run over it there),
+// scaled down by the X server to TW x TH.
+static int ambi_grab(unsigned long win, int w, int h, unsigned char *rgb) {
     if (!xd) {
         GdkDisplay *gd = gdk_display_get_default();
         if (!GDK_IS_X11_DISPLAY(gd)) return 0;
@@ -1386,18 +1390,23 @@ static int ambi_grab(float x, float y, float w, float h, unsigned char *rgb) {
         int scr = DefaultScreen(xd);
         Window root = RootWindow(xd, scr);
         XRenderPictFormat *fmt = XRenderFindVisualFormat(xd, DefaultVisual(xd, scr));
-        XRenderPictureAttributes pa;
-        pa.subwindow_mode = IncludeInferiors;
-        rootPic = XRenderCreatePicture(xd, root, fmt, CPSubwindowMode, &pa);
         smallPix = XCreatePixmap(xd, root, TW, TH, DefaultDepth(xd, scr));
         smallPic = XRenderCreatePicture(xd, smallPix, fmt, 0, NULL);
-        XRenderSetPictureFilter(xd, rootPic, FilterBilinear, NULL, 0);
     }
-    XTransform t = {{{ XDoubleToFixed(w / TW), 0, XDoubleToFixed(x) },
-                     { 0, XDoubleToFixed(h / TH), XDoubleToFixed(y) },
+    XWindowAttributes wa;
+    if (!win || !XGetWindowAttributes(xd, win, &wa) || wa.map_state != IsViewable) return 0;
+    XRenderPictFormat *wf = XRenderFindVisualFormat(xd, wa.visual);
+    if (!wf) return 0;
+    XRenderPictureAttributes pa;
+    pa.subwindow_mode = IncludeInferiors;
+    Picture src = XRenderCreatePicture(xd, win, wf, CPSubwindowMode, &pa);
+    XRenderSetPictureFilter(xd, src, FilterBilinear, NULL, 0);
+    XTransform t = {{{ XDoubleToFixed((double)w / TW), 0, 0 },
+                     { 0, XDoubleToFixed((double)h / TH), 0 },
                      { 0, 0, XDoubleToFixed(1.0) }}};
-    XRenderSetPictureTransform(xd, rootPic, &t);
-    XRenderComposite(xd, PictOpSrc, rootPic, None, smallPic, 0, 0, 0, 0, 0, 0, TW, TH);
+    XRenderSetPictureTransform(xd, src, &t);
+    XRenderComposite(xd, PictOpSrc, src, None, smallPic, 0, 0, 0, 0, 0, 0, TW, TH);
+    XRenderFreePicture(xd, src);
     XImage *im = XGetImage(xd, smallPix, 0, 0, TW, TH, AllPlanes, ZPixmap);
     if (!im) return 0;
     for (int j = 0; j < TH; j++) for (int i = 0; i < TW; i++) {
@@ -1432,7 +1441,7 @@ static void update_ambi(float dt) {
         else if ((detect || a->live > 0.0f) && wr[2] >= 320.0f && wr[3] >= 200.0f) {
             GdkDisplay *gd = gdk_display_get_default();
             gdk_x11_display_error_trap_push(gd);
-            int ok = ambi_grab(wr[0], wr[1], wr[2], wr[3], cur);
+            int ok = ambi_grab(S.xid[i], S.xw[i], S.xh[i], cur);
             if (gdk_x11_display_error_trap_pop(gd)) ok = 0;
             if (ok && detect) {
                 int cnt = 0, x0 = TW, y0 = TH, x1 = -1, y1 = -1;
@@ -1662,6 +1671,12 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         for (int i = 0; i < 4; i++) S.light[i] = CLAMP((float)g_ascii_strtod(tok[i + 1], NULL), 0.0f, 1.0f);
     } else if (tok[0] && !strcmp(tok[0], "AMBI") && tok[1]) {
         S.ambiOn = atoi(tok[1]);
+    } else if (tok[0] && !strcmp(tok[0], "XIDS")) {
+        int n = MIN(atoi(tok[1] ? tok[1] : "0"), MAX_WINS);
+        memset(S.xid, 0, sizeof S.xid);
+        for (int i = 0, k = 2; i < n && tok[k] && tok[k + 1] && tok[k + 2]; i++, k += 3) {
+            S.xid[i] = strtoul(tok[k], NULL, 10); S.xw[i] = atoi(tok[k + 1]); S.xh[i] = atoi(tok[k + 2]);
+        }
     } else if (tok[0] && !strcmp(tok[0], "WINS")) {
         parse_wins(tok);
     } else if (tok[0] && !strcmp(tok[0], "ROOFS")) {

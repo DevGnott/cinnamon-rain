@@ -599,7 +599,7 @@ class PhysicsRain {
 
     _sendWindows() {
         let ws = global.workspace_manager.get_active_workspace();
-        let wins = [], roofs = [], alive = new Set(), cand = [];
+        let wins = [], xids = [], roofs = [], alive = new Set(), cand = [];
         for (let a of global.get_window_actors()) {
             let w = a.meta_window;
             if (!w || w.minimized || !w.located_on_workspace(ws))
@@ -610,6 +610,12 @@ class PhysicsRain {
             let id = w.get_stable_sequence();
             alive.add(id);
             wins.push(r);
+            // the window's own X id and client size: Ambilight reads the
+            // picture from the window itself, not the screen (where our own
+            // drops run over it)
+            let xid = 0, c = r;
+            try { xid = w.get_xwindow() || 0; c = w.frame_rect_to_client_rect(r); } catch (e) {}
+            xids.push(xid + " " + c.width + " " + c.height);
             // roof: on by default for normal windows (the hotkey switches it
             // off and on per window), always in fullscreen
             let def = this._ctl.roofDefault && w.get_window_type() === Meta.WindowType.NORMAL;
@@ -629,6 +635,7 @@ class PhysicsRain {
                 this._ctl._roofed.delete(id);
         let w16 = wins.slice(-16);
         let msg = "WINS " + w16.length + w16.map(r => " " + r.x + " " + r.y + " " + r.width + " " + r.height).join("") + "\n" +
+                  "XIDS " + w16.length + xids.slice(-16).map(s => " " + s).join("") + "\n" +
                   "ROOFS " + roofs.slice(-16).length + roofs.slice(-16).map(s => " " + s).join("");
         if (msg !== this._lastMsg) {
             this._lastMsg = msg;
