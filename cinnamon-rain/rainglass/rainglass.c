@@ -18,6 +18,8 @@
 //   CFG <rain 0..1> <speed> <fog 0..1> <fps> <px>
 //   PAUSE <0|1>
 //   FLASH <strength>
+//   STORM <0|1> <dir -1|1>              storm clouds come in / move on
+//   BOLT <strength>                      lightning (in the clouds, sometimes a visible channel)
 //   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px)
 //   ROOFS <n> (<id> <x> <y> <w> <h>)*    windows that get a roof
 // Exits when stdin closes, so it never outlives the extension.
@@ -98,6 +100,10 @@ static struct {
     Roof roofs[MAX_ROOFS]; int nroofs;
     float wins[MAX_WINS * 4]; int nwins;
     float wind, gust, windEff;   // -1..1 setting, gustiness 0..1, current wind with gusts
+    // storm clouds: they come in from one side along the top edge.
+    // lead/trail: front and back edge, px measured from the side they come from
+    int storm, cdir; float cLead, cTrail, cDrift, cover;
+    float bolt[4], boltVis;      // x, seed, age (s), strength; visible channel or only glow
 
     char *wallPath;
     gint64 lastUs;
@@ -191,6 +197,10 @@ static const char *FS_FINAL =
     "uniform vec4 mon[4];\n"
     "uniform int nmon;\n"
     "uniform float fog, flash, t, rain, px, slant;\n"
+    "uniform vec4 cl;\n"            // cloud lead, trail (px from their side), dir, drift (px)
+    "uniform float cover;\n"        // 0..1 how much of the sky they cover
+    "uniform vec4 bolt;\n"          // x, seed, age, strength
+    "uniform float boltVis;\n"
     "out vec4 o;\n"
     "float h1(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
     "vec3 h3(vec2 p){ vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yxz + 33.33); return fract((q.xxy + q.yzz) * q.zyx); }\n"
@@ -216,11 +226,78 @@ static const char *FS_FINAL =
     "  float dx = abs(q.x - (col + 0.3 + 0.4 * r.z) * cw); float w = 0.35 * px * sc;\n"
     "  return (1.0 - smoothstep(w, w + px * 0.9, dx)) * (1.0 - u / len) * (0.4 + 0.6 * r.y);\n"
     "}\n"
+    "float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
+    "  return mix(mix(h1(i), h1(i + vec2(1.0, 0.0)), f.x), mix(h1(i + vec2(0.0, 1.0)), h1(i + 1.0), f.x), f.y); }\n"
+    "float fbm(vec2 p){ float a = 0.5, s = 0.0; mat2 m = mat2(1.6, 1.2, -1.2, 1.6);\n"
+    "  for (int i = 0; i < 5; i++) { s += a * vn(p); p = m * p + 3.1; a *= 0.5; } return s; }\n"
+    // jagged lightning channel: x of the channel at height y (px), three scales of zigzag
+    "float chan(float y, float s){ float H = res.y;\n"
+    "  return H * (0.07 * (vn(vec2(y / H * 5.0, s)) - 0.5) + 0.03 * (vn(vec2(y / H * 22.0, s + 7.0)) - 0.5) + 0.012 * (vn(vec2(y / H * 80.0, s + 13.0)) - 0.5)); }\n"
+    "float bline(vec2 p, float x0, float y0, float y1, float s, float lean){\n"
+    "  if (p.y < y0 || p.y > y1) return 0.0;\n"
+    "  float d = p.y - y0;\n"
+    "  float x = x0 + chan(p.y, s) - chan(y0, s) + d * lean;\n"
+    "  float sl = (chan(p.y + 2.0, s) - chan(p.y - 2.0, s)) / 4.0 + lean;\n"
+    "  float dx = abs(p.x - x) / sqrt(1.0 + sl * sl);\n"
+    "  float fade = 1.0 - smoothstep(0.6, 1.0, d / (y1 - y0));\n"
+    "  return (exp(-dx / (0.9 * px)) + 0.25 * exp(-dx / (9.0 * px))) * fade;\n"
+    "}\n"
+    // storm clouds seen from below at the top of the view: a dark, layered base
+    // with a ragged underside, thin and high at the front, thick behind it
+    "vec3 storm(vec2 p, vec3 c){\n"
+    "  float H = res.y;\n"
+    "  if (cl.x <= -0.5 * H) return c;\n"
+    "  float u = cl.z > 0.0 ? p.x : res.x - p.x;\n"
+    "  float ut = u - cl.w;\n"                                         // travels with the clouds
+    "  float y = p.y / H;\n"
+    "  vec2 q = vec2(ut / H * 1.7, y * 4.2);\n"
+    "  float nf = (vn(vec2(y * 6.0, ut / H * 2.0)) - 0.5) * 0.22 * H + (fbm(q * 1.3 + 9.0) - 0.5) * 0.3 * H;\n"
+    "  float m = smoothstep(0.0, 0.3 * H, cl.x - u + nf) * smoothstep(0.0, 0.3 * H, u - cl.y + nf);\n"
+    // bolt below the cloud base (drawn first, the cloud hides where it starts)
+    "  float age = bolt.z, s = bolt.w;\n"
+    "  float fl = s * (step(age, 0.05) + 0.7 * step(0.09, age) * step(age, 0.13) + 0.5 * step(0.19, age) * step(age, 0.24) + 0.25 * exp(-age * 9.0));\n"
+    "  if (boltVis > 0.5 && fl > 0.01) {\n"
+    "    float y1 = H * (0.62 + 0.38 * h1(vec2(bolt.y, 2.0)));\n"
+    "    float b = bline(p, bolt.x, 0.0, y1, bolt.y, 0.0);\n"
+    "    float yb = y1 * (0.25 + 0.25 * h1(vec2(bolt.y, 5.0)));\n"
+    "    float xb = bolt.x + chan(yb, bolt.y) - chan(0.0, bolt.y);\n"
+    "    float side = h1(vec2(bolt.y, 9.0)) < 0.5 ? -1.0 : 1.0;\n"
+    "    b += 0.55 * bline(p, xb, yb, yb + H * (0.12 + 0.15 * h1(vec2(bolt.y, 3.0))), bolt.y + 31.0, side * 0.45);\n"
+    "    c += vec3(0.85, 0.88, 1.0) * b * fl * 1.6;\n"
+    "  }\n"
+    "  if (m <= 0.001 || y > 0.6) return c * (1.0 - 0.3 * cover);\n"
+    "  float back = smoothstep(0.0, 0.9 * H, cl.x - u) * smoothstep(0.0, 0.9 * H, u - cl.y);\n"
+    "  vec2 w = vec2(fbm(q + vec2(0.0, t * 0.004)), fbm(q + vec2(5.2, 1.3) - vec2(t * 0.003, 0.0)));\n"
+    "  float n = fbm(q + 1.8 * w);\n"                                   // warped: billows and torn bits
+    "  float th = m * (0.45 + 0.55 * back) * (0.55 + 0.6 * fbm(vec2(ut / H * 0.6, 3.0)));\n"
+    "  float d = th - y / 0.42 + 0.55 * (n - 0.5);\n"
+    "  d += 0.22 * (fbm(q * 3.2 + 2.0 * w) - 0.5) * (1.0 - smoothstep(0.0, 0.5, d));\n"   // torn, ragged underside
+    "  float a = smoothstep(0.0, 0.09, d);\n"
+    "  float dens = smoothstep(0.0, 0.6, d);\n"
+    // layered striations along the base, lumps hanging below it
+    "  float str = vn(vec2(ut / H * 0.8, y * 26.0 + 3.0 * w.x));\n"
+    "  float roll = fbm(vec2(ut / H * 0.45 + 0.4 * w.y, y * 7.0 - 0.6 * th));\n"         // broad rolls along the base
+    "  vec3 thin = vec3(0.56, 0.59, 0.64), deep = vec3(0.07, 0.08, 0.1);\n"
+    "  vec3 cc = mix(thin, deep, dens * (0.55 + 0.6 * roll)) * (0.5 + 1.0 * n) * (0.85 + 0.3 * str);\n"
+    "  cc *= 0.8 + 0.45 * smoothstep(0.35, 0.75, roll) * (1.0 - smoothstep(0.0, 0.45, y));\n"
+    "  cc += vec3(0.05, 0.05, 0.04) * (1.0 - dens) * smoothstep(0.4, 0.8, w.y);\n"      // a little light through thin parts
+    // lightning inside: thin parts light up most
+    "  float gx = (p.x - bolt.x) / (0.22 * H * (1.0 + h1(vec2(bolt.y, 1.0))));\n"
+    "  float glow = fl * exp(-gx * gx) * (1.0 - 0.55 * dens) * (0.6 + 0.8 * n);\n"
+    "  cc += vec3(0.7, 0.75, 0.95) * glow * 1.3;\n"
+    "  c *= 1.0 - 0.3 * cover - 0.25 * m * (1.0 - smoothstep(0.0, 0.7, y));\n"     // gloom below them
+    "  return mix(c, cc, a);\n"
+    "}\n"
     "vec3 scene(vec2 p, float lod){\n"
     "  vec3 c = textureLod(wall, wallUV(p), lod).rgb;\n"
     // rain = amount curve (0..3): more, denser streaks, a far layer in heavy rain
     "  float dn = min(rain * 0.45, 0.85);\n"
     "  float st = streak(p, 0.6, 1.0, dn) * 0.35 + streak(p, 1.25, 2.0, dn) * 0.6 + streak(p, 0.4, 3.0, clamp((rain - 0.8) * 0.4, 0.0, 0.8)) * 0.25;\n"
+    "  st += streak(p, 1.9, 4.0, clamp((rain - 2.5) * 0.25, 0.0, 0.7)) * 0.7;\n"          // a storm: big close streaks
+    "  c = storm(p, c);\n"
+    // sheets of rain sweeping across in a downpour
+    "  float veil = clamp((rain - 3.0) * 0.07, 0.0, 0.22) * (0.5 + 0.8 * vn(vec2((p.x + p.y * slant) / res.y * 2.5 - t * 0.6, t * 0.05)));\n"
+    "  c = mix(c, vec3(0.4, 0.43, 0.48) * (0.6 + 0.4 * dot(c, vec3(0.33))), veil);\n"
     "  return c + vec3(0.55, 0.62, 0.72) * st * 0.22;\n"
     "}\n"
     "void main(){\n"
@@ -887,6 +964,10 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.t, 10000.0));
         glUniform1f(glGetUniformLocation(p, "rain"), S.rain + 2.0f * S.rain * S.rain);
         glUniform1f(glGetUniformLocation(p, "slant"), -S.windEff * 0.6f);
+        glUniform4f(glGetUniformLocation(p, "cl"), S.cLead, S.cTrail, (float)S.cdir, S.cDrift);
+        glUniform1f(glGetUniformLocation(p, "cover"), S.cover);
+        glUniform4fv(glGetUniformLocation(p, "bolt"), 1, S.bolt);
+        glUniform1f(glGetUniformLocation(p, "boltVis"), S.boltVis);
     } else {
         float rr[MAX_ROOFS * 4], ra[MAX_ROOFS];
         int n = 0;
@@ -976,6 +1057,30 @@ static void update_roofs(float dt) {
     S.nroofs = n;
 }
 
+// Storm clouds come in with the wind: the front crosses the screen in about
+// 2.5 minutes, then they keep drifting slowly; when the storm ends the back
+// edge moves through the same way.
+static void update_clouds(float dt) {
+    float off = -0.6f * S.H, far = S.W + 0.6f * S.H;
+    float fast = (far - off) / 150.0f;
+    float slow = S.px * (6.0f + 14.0f * fabsf(S.windEff));
+    if (S.storm && S.cTrail > -1e5f) {          // storm back while they were leaving: they return
+        S.cTrail -= fast * dt; S.cDrift += slow * dt;
+        if (S.cTrail <= off) S.cTrail = -1e6f;
+    } else if (S.storm && S.cLead < far) {
+        if (S.cLead <= off) { S.cLead = off; S.cTrail = -1e6f; }
+        S.cLead += fast * dt; S.cDrift += fast * dt;
+    } else if (!S.storm && S.cLead > off) {
+        if (S.cTrail < off) S.cTrail = off;
+        S.cTrail += fast * dt; S.cDrift += fast * dt;
+        if (S.cTrail >= far) S.cLead = S.cTrail = off - 1.0f;
+    } else if (S.cLead > off) S.cDrift += slow * dt;
+    if (S.cDrift > 1e5f) S.cDrift -= 1e5f;
+    float l = MIN(S.cLead, (float)S.W), tr = MAX(S.cTrail, 0.0f);
+    S.cover = S.cLead > off ? CLAMP((l - tr) / S.W, 0.0f, 1.0f) : 0.0f;
+    S.bolt[2] += dt;
+}
+
 static gboolean tick(gpointer d) {
     gint64 now = g_get_monotonic_time();
     float dt = S.lastUs ? (now - S.lastUs) / 1e6f : 0.016f;
@@ -989,6 +1094,7 @@ static gboolean tick(gpointer d) {
         float g = 0.5f * sinf(tt * 0.37f) + 0.3f * sinf(tt * 1.13f + 1.0f) + 0.2f * sinf(tt * 2.9f + 2.0f);
         S.windEff = S.wind * (1.0f + S.gust * 0.7f * g);
         update_roofs(dt);
+        update_clouds(dt);
         simulate(dt);
         S.simFrame++;
     }
@@ -1052,7 +1158,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     g_strstrip(line);
     char **tok = g_strsplit(line, " ", -1);
     if (tok[0] && !strcmp(tok[0], "CFG") && g_strv_length(tok) >= 6) {
-        S.rain = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
+        S.rain = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 2.0f);
         S.speed = MAX((float)g_ascii_strtod(tok[2], NULL), 0.05f);
         S.fog = CLAMP((float)g_ascii_strtod(tok[3], NULL), 0.0f, 1.0f);
         int f = atoi(tok[4]);
@@ -1068,6 +1174,25 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.lastUs = 0;
     } else if (tok[0] && !strcmp(tok[0], "FLASH") && tok[1]) {
         S.flash = 0.15f + 0.35f * CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
+        S.flashT = 0.45f;
+    } else if (tok[0] && !strcmp(tok[0], "STORM") && tok[1]) {
+        int on = atoi(tok[1]) != 0;
+        if (atoi(tok[1]) == 2) { S.cLead = S.W + 0.6f * S.H; S.cTrail = -1e6f; }   // test: already there
+        int dir = tok[2] && atoi(tok[2]) < 0 ? -1 : 1;
+        if (on && !S.storm && S.cLead <= -0.5f * S.H) S.cdir = dir;   // new clouds: from the wind's side
+        S.storm = on;
+    } else if (tok[0] && !strcmp(tok[0], "BOLT") && tok[1]) {
+        float s = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
+        // somewhere under the clouds, not right at their ragged front
+        float a = MAX(S.cTrail, 0.0f) + 0.1f * S.W, b = MIN(S.cLead, (float)S.W) - 0.15f * S.W;
+        float u = b > a ? a + frand() * (b - a) : CLAMP(S.cLead - 0.3f * S.H, 0.0f, (float)S.W);
+        S.bolt[0] = S.cdir > 0 ? u : S.W - u;
+        if (tok[2]) { S.bolt[0] = (float)g_ascii_strtod(tok[2], NULL); b = a + 1.0f; }   // test: at this x
+        S.bolt[1] = floorf(frand() * 997.0f);
+        S.bolt[2] = 0.0f;
+        S.bolt[3] = 0.5f + 0.5f * s;
+        S.boltVis = (b > a && (tok[2] || frand() < 0.35f + 0.4f * s)) ? 1.0f : 0.0f;
+        S.flash = 0.1f + 0.3f * s;
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "WINS")) {
         parse_wins(tok);
@@ -1139,6 +1264,7 @@ int main(int argc, char **argv) {
     // "0.83" as 0 and drop every non-integer setting from the extension
     setlocale(LC_NUMERIC, "C");
     srand((unsigned)g_get_monotonic_time());
+    S.cdir = 1; S.cLead = S.cTrail = -1e6f; S.bolt[2] = 99.0f;
     S.rain = 0.6f; S.speed = 1.0f; S.fog = 0.5f; S.fps = 30; S.px = 2.0f;
     gboolean above = argc > 1 && !strcmp(argv[1], "--above");
 

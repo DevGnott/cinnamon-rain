@@ -92,6 +92,8 @@ class QuickDesklet extends Desklet.Desklet {
             let next = { on: "random", random: "off", off: "on" };
             this._write("weather", next[this._v("weather")] || "on");
         });
+        // anchor: in random weather, stay near my values (on) or wander freely (off)
+        this._anchor = this._toggle(row, "find-location-symbolic", "Anker", () => this._write("weather-anchor", !this._v("weather-anchor")));
         this._set.add_child(row);
 
         this._strength = this._slider("Menge", () => "rain-strength");
@@ -153,17 +155,19 @@ class QuickDesklet extends Desklet.Desklet {
             return;
         }
         let soon = st.forecast && st.forecast[0] ? st.forecast[0].rain : 0;
-        let [icon, text] = this._condition(st.rain, st.wind, st.thunder, st.fog, soon);
+        let [icon, text] = this._condition(st.rain, st.wind, st.storm, st.fog, soon, st.stormComing);
         this._nowIcon.icon_name = icon;
         this._cond.text = text;
         let mins = m => m < 1.5 ? "gleich" : "in ca. " + Math.round(m) + " min";
-        if (st.mode === "random")
+        if (st.stormComing && !(st.storm > 0.3))
+            this._sub.text = "Gewitter " + mins(st.stormIn / 60);
+        else if (st.mode === "random")
             this._sub.text = st.raining ? "Regen hört " + mins(st.phaseLeft / 60) + " auf" : "Nächster Regen " + mins(st.phaseLeft / 60);
         else
             this._sub.text = st.mode === "off" ? "Regen ausgeschaltet" : "Dauerregen";
 
         this._stRain.v.text = Math.round(st.rain * 100) + " %";
-        this._stRain.x.text = st.rain < 0.02 ? "trocken" : st.rain < 0.45 ? "leicht" : st.rain < 0.75 ? "mittel" : "stark";
+        this._stRain.x.text = st.rain < 0.02 ? "trocken" : st.rain < 0.45 ? "leicht" : st.rain < 0.75 ? "mittel" : st.rain <= 1 ? "stark" : "extrem";
         this._stWind.v.text = this._windText(st.wind);
         this._stWind.x.text = Math.abs(st.wind) < 0.03 ? "windstill" : "Böen bis " + Math.round(Math.abs(st.wind) * 70 * (1 + 0.7 * st.gusts)) + " km/h";
         this._stFog.v.text = Math.round(st.fog * 100) + " %";
@@ -173,7 +177,7 @@ class QuickDesklet extends Desklet.Desklet {
             let c = this._fc[i];
             if (!c) return;
             c.t.text = "+" + f.min + " min";
-            c.ic.icon_name = this._condition(f.rain, f.wind, st.thunder, st.fog, f.rain)[0];
+            c.ic.icon_name = this._condition(f.rain, f.wind, f.storm ? 1 : 0, st.fog, f.rain)[0];
             c.v.text = f.rain < 0.02 ? "–" : Math.round(f.rain * 100) + " %";
         });
     }
@@ -184,11 +188,12 @@ class QuickDesklet extends Desklet.Desklet {
         return (w > 0 ? "→ " : "← ") + kmh + " km/h";
     }
 
-    _condition(rain, wind, thunder, fog, soon) {
+    _condition(rain, wind, storm, fog, soon, coming) {
+        if (storm > 0.3) return ["weather-storm-symbolic", rain > 1.2 ? "Unwetter" : "Gewitter"];
+        if (coming && rain < 0.45) return ["weather-overcast-symbolic", "Gewitter zieht auf"];
         if (rain < 0.02)
             return soon > 0.05 ? ["weather-overcast-symbolic", "Regen zieht auf"]
                 : fog > 0.6 ? ["weather-overcast-symbolic", "Bewölkt"] : ["weather-few-clouds-symbolic", "Trocken"];
-        if (thunder > 0.4 && rain > 0.5) return ["weather-storm-symbolic", "Gewitter"];
         if (Math.abs(wind) > 0.6 && rain > 0.45) return ["weather-storm-symbolic", "Regensturm"];
         if (rain < 0.2) return ["weather-showers-scattered-symbolic", "Nieselregen"];
         if (rain < 0.45) return ["weather-showers-scattered-symbolic", "Leichter Regen"];
@@ -342,7 +347,8 @@ class QuickDesklet extends Desklet.Desklet {
 
         // only what applies to the current effect
         this._vol.row.visible = !!this._v("sound-on");
-        this._thunder.visible = !!this._v("sound-on") && !!this._v("sound-thunder");
+        this._anchor.btn.visible = wx === "random";
+        mark(this._anchor, this._v("weather-anchor"));
 
         for (let s of [this._strength, this._fog, this._vol, this._wind]) {
             if (s.dragging)

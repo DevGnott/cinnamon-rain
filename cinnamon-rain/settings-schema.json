@@ -81,7 +81,7 @@
   "lightning": {
     "type": "switch",
     "default": true,
-    "description": "Blitz"
+    "description": "Blitze bei Gewitter"
   },
   "header-wetter": {
     "type": "header",
@@ -124,6 +124,22 @@
     "step": 0.05,
     "default": 0.6,
     "description": "Zufall: wie stark Dauer, Menge, Beschlag und Wind schwanken",
+    "dependency": "weather=random"
+  },
+  "weather-anchor": {
+    "type": "switch",
+    "default": true,
+    "description": "Zufall: Anker auf meine Werte",
+    "tooltip": "An: Menge, Beschlag und Wind schwanken nur in einem Band um deine Einstellung. Aus: sie wandern frei, bis ganz aus oder ganz voll.",
+    "dependency": "weather=random"
+  },
+  "storm-chance": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.25,
+    "description": "Zufall: Anteil der Regenphasen, die ein Gewitter werden",
     "dependency": "weather=random"
   },
   "wind": {
@@ -229,20 +245,12 @@
     "default": 0.8,
     "description": "Donner Lautstaerke"
   },
-  "thunder-frequency": {
-    "type": "scale",
-    "min": 0,
-    "max": 1,
-    "step": 0.05,
-    "default": 0.3,
-    "description": "Gewitter-Haeufigkeit"
-  },
   "thunder-now": {
     "type": "spinbutton",
     "min": 0,
     "max": 1000000,
     "step": 1,
     "default": 0,
-    "description": "Gewitter jetzt (intern)"
+    "description": "Gewitter jetzt (intern, vom Desklet)"
   }
 }

@@ -10,6 +10,8 @@ const Settings = imports.ui.settings;
 
 const UUID = "cinnamon-rain";
 const SOUND_RETRY_S = 10;
+const STORM_RAIN = 1.5;      // 1.5 x the 100 % amount (twice the drops: the curve is steep)
+const STORM_LEAD_S = 150;    // clouds arrive this long before the storm's rain
 const STATUS_PATH = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
 
 var ctl = null;   // var: reachable from Looking Glass for debugging
@@ -102,11 +104,12 @@ class Controller {
             this._weatherTick(false);
         });
         // weather: rain on/off/random, wind
-        this._wx = { raining: true, until: 0, level: 1, target: 1, spell: 1, sent: "" };
+        this._wx = { raining: true, until: 0, level: 1, target: 1, spell: 1, sent: "", storm: null, mix: 0, dir: 1 };
         this.settings.bind("weather", "weather", () => this._weatherTick(true));
         this.settings.bind("weather-dry", "weatherDry", null);
         this.settings.bind("weather-wet", "weatherWet", null);
         this.settings.bind("weather-random", "weatherRandom", null);
+        this.settings.bind("weather-anchor", "weatherAnchor", null);
         this.settings.bind("wind", "wind", () => { mine("wind"); live(); });
         this.settings.bind("wind-gusts", "windGusts", live);
         this._wx.level = this._wx.target = this.weather === "off" ? 0 : 1;
@@ -125,9 +128,13 @@ class Controller {
             ["sound-patter", "soundPatter"], ["sound-patter-volume", "soundPatterVolume"],
             ["sound-drips", "soundDrips"], ["sound-drips-volume", "soundDripsVolume"],
             ["sound-wind", "soundWind"], ["sound-wind-volume", "soundWindVolume"],
-            ["sound-thunder", "soundThunder"], ["sound-thunder-volume", "soundThunderVolume"],
-            ["thunder-frequency", "thunderFrequency"], ["thunder-now", "thunderNow"]])
+            ["sound-thunder", "soundThunder"], ["sound-thunder-volume", "soundThunderVolume"],            ])
             this.settings.bind(key, prop, sound);
+        this.settings.bind("storm-chance", "stormChance", null);
+        // the desklet's "Gewitter jetzt" button counts this up
+        this.settings.bind("thunder-now", "thunderNow", () => this._startStorm());
+        this._thunderCount = 0;
+        this._thunderStrength = 0.7;
 
         this._fsId = global.display.connect("in-fullscreen-changed", () => {
             if (this._effect)
@@ -148,14 +155,24 @@ class Controller {
     // how hard it rains right now: the amount setting times the weather
     // In "random" weather, amount, fog and wind wander slowly around the
     // settings; otherwise the settings apply as they are.
+    // A storm (w.mix 0..1, fading in and out) takes over: far more rain than
+    // 100 %, strong wind from the storm's side, gusts, a fogged pane.
     get rainNow() {
-        return this._drift("rain", this.rainStrength) * this._wx.level;
+        let base = this._drift("rain", this.rainStrength) * this._wx.level;
+        return base + (STORM_RAIN - base) * this._wx.mix;
     }
     get fogNow() {
-        return this._drift("fog", this.fog);
+        let base = this._drift("fog", this.fog);
+        return base + (Math.max(base, 0.6) - base) * this._wx.mix;
     }
     get windNow() {
-        return this._drift("wind", this.wind);
+        let base = this._drift("wind", this.wind);
+        let sw = this._wx.dir * Math.max(Math.abs(base), 0.8);
+        return base + (sw - base) * this._wx.mix;
+    }
+    get gustsNow() {
+        let g = this.windGusts;
+        return g + (Math.max(g, 0.85) - g) * this._wx.mix;
     }
     _drift(key, base) {
         let d = this._wd && this._wd[key];
@@ -175,7 +192,13 @@ class Controller {
         }
         if (now >= d.next) {
             let spread = (hi - lo) * (0.08 + 0.3 * this.weatherRandom);
-            d.target = Math.max(lo, Math.min(hi, d.v + (Math.random() * 2 - 1) * spread + 0.3 * (base - d.v)));
+            let goal = d.v + (Math.random() * 2 - 1) * spread;
+            if (this.weatherAnchor) {
+                // anchored: stays in a band around the setting (wider with more randomness)
+                let band = (hi - lo) * (0.1 + 0.25 * this.weatherRandom);
+                goal = Math.max(base - band, Math.min(base + band, goal + 0.3 * (base - d.v)));
+            }
+            d.target = Math.max(lo, Math.min(hi, goal));
             d.next = now + 60 + Math.random() * 180;
         }
         let rate = (hi - lo) * 0.15 / 60 * 2;   // per 2 s tick
@@ -198,20 +221,33 @@ class Controller {
                 w.spell = ph.spell;
                 w.until = now + ph.len;
                 w.next = this._planPhase(!w.raining);
+                if (ph.storm && !w.storm)
+                    w.storm = { from: now, rainAt: now + (first ? 60 : 0), end: w.until, dir: this._stormDir() };
             }
+            // the clouds of a coming storm show up a while before its rain
+            if (!w.storm && !w.raining && w.next && w.next.storm && now >= w.until - STORM_LEAD_S)
+                w.storm = { from: now, rainAt: w.until, end: w.until + w.next.len, dir: this._stormDir() };
             w.target = this._spellTarget(w.raining, w.spell, now);
         } else {
             w.until = 0;
             w.target = this.weather === "off" ? 0 : 1;
         }
+        if (w.storm && now >= w.storm.end)
+            w.storm = null;
+        if (w.storm)
+            w.dir = w.storm.dir;
+        let mt = w.storm && now >= w.storm.rainAt ? 1 : 0;
+        w.mix += Math.max(-2 / 90, Math.min(2 / 60, mt - w.mix));
+        if (w.storm && this.lightning && !this._boltId && now - w.storm.from > 75)
+            this._armBolt();
         let step = (changed && this.weather !== "random") || w.snap ? 1 : 2 / 90;
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
-        this._wander("rain", this.rainStrength, 0.05, 1, now);
+        this._wander("rain", this.rainStrength, this.weatherAnchor ? 0.05 : 0, 1, now);
         this._wander("fog", this.fog, 0, 1, now);
         this._wander("wind", this.wind, -1, 1, now);
         this._writeStatus(now);
-        let sig = [this.rainNow, this.fogNow, this.windNow].map(v => v.toFixed(2)).join(" ");
+        let sig = [this.rainNow, this.fogNow, this.windNow, this.gustsNow].map(v => v.toFixed(2)).join(" ") + (w.storm ? " S" : "");
         if (sig !== w.sent) {
             w.sent = sig;
             this._live();
@@ -222,7 +258,53 @@ class Controller {
     _planPhase(raining) {
         let rnd = this.weatherRandom;
         let len = (raining ? this.weatherWet : this.weatherDry) * 60 * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
-        return { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random() };
+        return { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random(),
+                 storm: raining && Math.random() < this.stormChance };
+    }
+
+    _stormDir() {
+        let wd = this._drift("wind", this.wind);
+        return Math.abs(wd) > 0.05 ? Math.sign(wd) : (Math.random() < 0.5 ? -1 : 1);
+    }
+
+    // "Gewitter jetzt": clouds now, the storm's rain a minute later
+    _startStorm() {
+        let w = this._wx, now = GLib.get_monotonic_time() / 1e6;
+        let len = Math.max(8 * 60, this.weatherWet * 60 * 0.6);
+        w.storm = { from: now, rainAt: now + 60, end: now + 60 + len, dir: this._stormDir() };
+        if (this.weather === "random") {
+            w.raining = true;
+            w.spell = 1;
+            w.until = w.storm.end;
+            w.next = this._planPhase(false);
+        }
+        this._weatherTick(false);
+    }
+
+    // Lightning at random moments while a storm is overhead; the thunder
+    // follows after the time sound needs from where it struck.
+    _armBolt() {
+        let mean = 9 - 5 * this._wx.mix;
+        let ms = Math.round(1000 * Math.min(40, -Math.log(1 - Math.random()) * mean + 1.5));
+        this._boltId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._boltId = 0;
+            if (!this._wx.storm || !this.lightning || !this.settings)
+                return GLib.SOURCE_REMOVE;
+            let strength = 0.35 + 0.65 * Math.random();
+            if (this._effect && this._effect.bolt)
+                this._effect.bolt(strength);
+            else
+                this.flash(strength);
+            let delay = 0.3 + (1 - strength) * 5 + Math.random();
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.round(delay * 1000), () => {
+                this._thunderCount++;
+                this._thunderStrength = strength;
+                if (this._soundUpd) this._soundUpd();
+                return GLib.SOURCE_REMOVE;
+            });
+            this._armBolt();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // showers come and go a little even while it rains
@@ -249,13 +331,20 @@ class Controller {
                 target = this._spellTarget(!w.next.raining, 0.8, t);   // beyond what is planned: a guess
             level += Math.max(-step / 90, Math.min(step / 90, target - level));
         }
+        let storm = (w.storm && end >= w.storm.rainAt && end < w.storm.end) ||
+            (this.weather === "random" && w.next && w.next.storm && end >= w.until && end < w.until + w.next.len);
         let glide = (key, base, range) => {
             let d = this._wd && this._wd[key];
             if (this.weather !== "random" || !d) return base;
             let r = range * 0.15 / 60 * dt;
             return d.v + Math.max(-r, Math.min(r, d.target - d.v));
         };
-        return { rain: glide("rain", this.rainStrength, 0.95) * level, wind: glide("wind", this.wind, 2) };
+        let rain = glide("rain", this.rainStrength, 0.95) * level, wind = glide("wind", this.wind, 2);
+        if (storm) {
+            rain = STORM_RAIN;
+            wind = w.dir * Math.max(Math.abs(wind), 0.8);
+        }
+        return { rain, wind, storm: !!storm };
     }
 
     // Live weather for the desklet, in the runtime dir (RAM), every 2 s.
@@ -263,8 +352,9 @@ class Controller {
         let w = this._wx;
         let st = {
             active: !!this.active, mode: this.weather,
-            rain: this.rainNow, fog: this.fogNow, wind: this.windNow, gusts: this.windGusts,
-            thunder: !!(this.soundOn && this.soundThunder) ? this.thunderFrequency : 0,
+            rain: this.rainNow, fog: this.fogNow, wind: this.windNow, gusts: this.gustsNow,
+            storm: w.mix, stormComing: !!(w.storm && now < w.storm.rainAt),
+            stormIn: w.storm ? Math.max(0, w.storm.rainAt - now) : -1,
             raining: this.weather === "random" ? w.raining : this.weather !== "off",
             phaseLeft: this.weather === "random" ? Math.max(0, w.until - now) : -1,
             forecast: [5, 10, 15, 20, 30].map(m => Object.assign({ min: m }, this._predict(m * 60, now))),
@@ -297,6 +387,9 @@ class Controller {
         Main.layoutManager.disconnect(this._monId);
         Main.keybindingManager.removeHotKey("cinnamon-rain-roof");
         try { Gio.File.new_for_path(STATUS_PATH).delete(null); } catch (e) {}   // desklet: "off"
+        if (this._boltId)
+            GLib.source_remove(this._boltId);
+        this._boltId = 0;
         if (this._wxTimer)
             GLib.source_remove(this._wxTimer);
         this._wxTimer = 0;
@@ -438,7 +531,8 @@ class PhysicsRain {
 
     updateParams() {
         let c = this._ctl;
-        this._send("CFG " + [c.rainNow.toFixed(3), c.rainSpeed, c.fogNow.toFixed(3), c.fps, global.ui_scale || 1, c.windNow.toFixed(3), c.windGusts].join(" "));
+        this._send("CFG " + [c.rainNow.toFixed(3), c.rainSpeed, c.fogNow.toFixed(3), c.fps, global.ui_scale || 1, c.windNow.toFixed(3), c.gustsNow.toFixed(3)].join(" "));
+        this._send("STORM " + (c._wx.storm ? 1 : 0) + " " + c._wx.dir);
     }
 
     onFullscreenChanged() {
@@ -447,6 +541,10 @@ class PhysicsRain {
 
     flash(strength) {
         this._send("FLASH " + strength.toFixed(2));
+    }
+
+    bolt(strength) {
+        this._send("BOLT " + strength.toFixed(2));
     }
 }
 
@@ -614,8 +712,9 @@ class SoundEngine {
             patter: layer(c.soundPatter, c.soundPatterVolume),
             drips: layer(c.soundDrips, c.soundDripsVolume),
             wind: layer(c.soundWind, c.soundWindVolume),
-            thunder: { on: !!c.soundThunder, volume: c.soundThunderVolume, frequency: c.thunderFrequency },
-            thunder_now: Number(c.thunderNow) || 0,
+            thunder: { on: !!c.soundThunder, volume: c.soundThunderVolume, frequency: 0 },
+            thunder_now: c._thunderCount || 0,
+            thunder_strength: c._thunderStrength || 0.7,
         };
         try {
             GLib.file_set_contents(this._cfgPath, JSON.stringify(cfg));  // atomic

@@ -13,10 +13,15 @@ a small quick-settings desklet.
   both ends, down the window's sides and falls from its bottom corners. The
   window itself stays dry.
 - **Weather:** rain always, never, or at random: dry and rainy spells come and
-  go, and amount, fog and wind drift slowly while it rains.
+  go, and amount, fog and wind drift slowly while it rains. With the anchor
+  on they stay near your settings; with it off they wander freely, from
+  nothing to a downpour.
+- **Thunderstorms:** dark storm clouds drift in with the wind along the top of
+  the screen, then comes rain at twice the 100 % amount, lightning inside the
+  clouds and now and then a visible bolt. Thunder follows each flash.
 - **Wind** from either side, with gusts: slants the falling rain and pushes
   sliding drops sideways.
-- **Thunder and lightning,** and rain sound from your own recordings.
+- **Rain sound** from your own recordings.
 
 The settings and the desklet are in German.
 

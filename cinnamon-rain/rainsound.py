@@ -6,7 +6,7 @@ Plays real recordings from the sounds/ folder next to this script:
   window*  rain on the window (loop)       -> "patter" in the config
   drip*    drips              (loop)
   wind*    wind               (loop)
-  thunder* thunder claps      (one-shots, randomly scheduled)
+  thunder* thunder claps      (one-shots, when the extension's storm calls for one)
 Any format ffmpeg can read. A layer without files stays silent.
 
 Usage:  rainsound.py CONFIG_JSON              live, streams to pw-play
@@ -105,21 +105,30 @@ class Player:
         self.active = []      # [clap, pos, gain, pan]
 
     def _schedule(self, c, paused):
+        # Thunder normally comes from the extension's storms: it counts up
+        # thunder_now when a clap is due (the lightning already happened).
+        # frequency > 0 adds own random claps with a flash, as before.
         th = c["thunder"]
-        mean = 8.0 + 112.0 * (1.0 - float(th["frequency"]))
+        freq = float(th.get("frequency", 0))
         forced = self.thunder_now is not None and c.get("thunder_now", 0) != self.thunder_now
         self.thunder_now = c.get("thunder_now", 0)
-        if self.next_strike is None:
-            self.next_strike = self.t + random.expovariate(1.0 / mean)
+        if freq <= 0:
+            self.next_strike = float("inf")
+        elif self.next_strike is None or self.next_strike == float("inf"):
+            self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
         if paused or not th["on"] or not self.claps or self.pending:
             return
-        if self.t < self.next_strike and not forced:
+        if forced:
+            strength = float(c.get("thunder_strength", 0.7))
+            delay = 0.0
+        elif self.t >= self.next_strike:
+            strength = random.uniform(0.2, 1.0)
+            print("FLASH %.2f" % strength, flush=True)
+            delay = 0.3 + (1.0 - strength) * 2.7     # far away: later and quieter
+            self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
+        else:
             return
-        strength = random.uniform(0.2, 1.0)
-        print("FLASH %.2f" % strength, flush=True)
-        delay = 0.3 + (1.0 - strength) * 2.7     # far away: later and quieter
         self.pending = (self.t + delay, random.choice(self.claps), 0.4 + 0.6 * strength, random.uniform(-0.5, 0.5))
-        self.next_strike = self.t + random.expovariate(1.0 / mean)
 
     def block(self):
         c = self.cfg
