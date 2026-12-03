@@ -16,6 +16,13 @@ a small quick-settings desklet.
   go, and amount, fog and wind drift slowly while it rains. With the anchor
   on they stay near your settings; with it off they wander freely, from
   nothing to a downpour.
+- **Time of day:** the light outside follows the clock: dark and bluish at
+  night, warm when the sun is low (latitude setting, longitude from the time
+  zone).
+- **Showers:** some rainy spells come as shower cells that pass one after
+  another, each with a gust front just before it.
+- **Sun after the rain:** the sun comes out, drops glint, the pane dries and
+  clears; now and then a rainbow.
 - **Thunderstorms:** dark storm clouds drift in with the wind along the top of
   the screen, then comes rain at twice the 100 % amount, lightning inside the
   clouds and now and then a visible bolt. Thunder follows each flash.
