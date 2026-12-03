@@ -7,7 +7,8 @@ them (RainSynth); recordings in the sounds/ folder next to this script win:
   window*  rain on the window (loop)       -> "patter" in the config
   drip*    drips              (loop)
   wind*    wind               (loop)
-  thunder* thunder claps      (one-shots, when the extension's storm calls for one)
+  thunder* thunder claps      (one-shots, when the extension's storm calls for one;
+                               synthesized when there are none)
 Any format ffmpeg can read. A layer without files stays silent.
 
 Usage:  rainsound.py CONFIG_JSON              live, streams to pw-play
@@ -21,6 +22,7 @@ import os
 import random
 import signal
 import subprocess
+import threading
 import sys
 import wave
 
@@ -180,10 +182,14 @@ class RainSynth:
         ha = min(a, 0.5) + 0.1 * u * u * (3 - 2 * u)       # tempo cap
         pour = min(1.0, max(0.0, (a - 0.5) / 0.5))
         up = min(1.0, max(0.0, (a - 0.4) / 0.6)) ** 2
+        # the bright ticks turn scratchy once they come fast: from light-medium
+        # rain on they fade into the duller (water film) version
+        v = min(1.0, max(0.0, (a - 0.3) / 0.45))
+        film = 0.9 * v * v * (3 - 2 * v)
         # indoors you only hear the drops that hit your own pane: few in light rain
         # (~2/s drizzle, ~10/s light), and those are the bigger, lower ones
-        self._hits(self.pane, 6300 ** ha, 0.45, 0.3, ha, 0.7 * pour)
-        self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, 0.7 * pour)
+        self._hits(self.pane, 6300 ** ha, 0.45, 0.3, ha, film)
+        self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, film)
         patter = self.acc[:BLOCK].astype(np.float32)
         self.acc = np.roll(self.acc, -BLOCK, axis=0)
         self.acc[-BLOCK:] = 0
@@ -191,6 +197,36 @@ class RainSynth:
         self.pos = (self.pos + BLOCK) % self.LOOP
         wash = self.washL[idx] * (pour * pour) + self.lowL[idx] * up
         return patter * self.GAIN, wash * self.GAIN
+
+
+def thunder_clap(dist, rng, sec=12.0):
+    """Synthesized thunder. dist 0 = right overhead: a sharp crack, then the
+    rolls; 1 = far away: only a low, slow rumble."""
+    n = int(sec * SR)
+    t = np.arange(n) / SR
+    rolls = sorted(rng.uniform(0.0, 3.5 + 2 * dist, 5 + rng.integers(0, 3)))
+    env = np.zeros(n)
+    for i, r0 in enumerate(rolls):
+        a = rng.uniform(0.4, 1.0) * (1.0 if i else 1.3)
+        u = np.clip(t - r0 - 0.15 * (1 - dist), 0, None)
+        env += a * (1 - np.exp(-u / (0.08 + 0.5 * dist))) * np.exp(-u / (rng.uniform(0.8, 2.2) * (1 + dist)))
+    env /= env.max()
+
+    def nz(lo, hi, tilt, m=n):
+        x = shape(rng.standard_normal((m, 2)), lo, hi, tilt=tilt)
+        return x / (np.abs(x).max() + 1e-9)
+    x = (nz(25, 110 + 140 * (1 - dist), -6) + 0.5 * (1 - 0.8 * dist) * nz(90, 500 + 1500 * (1 - dist), -3)) * env[:, None]
+    if dist < 0.5:                       # the crack
+        cn = int(0.6 * SR)
+        tc = np.arange(cn) / SR
+        crack = nz(300, 9000, -1, cn) * np.exp(-tc / 0.12)[:, None]
+        sp = np.zeros((cn, 2))
+        sp[rng.integers(0, int(0.35 * SR), 120)] = rng.standard_normal((120, 2)) * 4
+        crack += shape(sp, 500, 8000) * np.exp(-tc / 0.2)[:, None]
+        x[:cn] += crack / (np.abs(crack).max() + 1e-9) * 0.9 * (1 - 2 * dist)
+    x = shape(x, 20, 9000 - 7500 * dist)
+    x *= np.linspace(1, 0, n)[:, None] ** 0.5      # no hard end
+    return (x / (np.abs(x).max() + 1e-9) * (1.0 - 0.6 * dist)).astype(np.float32)
 
 
 class Player:
@@ -205,13 +241,22 @@ class Player:
         # no recording for rain or patter: compute them live
         self.synth = RainSynth() if not ("rain" in self.loops and "patter" in self.loops) else None
         self.claps = [c for c in (decode(f) for f in files("thunder")) if c is not None]
+        # no recordings: synthesize a few near and far claps in the background
+        self.near, self.far = [], []
+        if not self.claps:
+            def make():
+                rng = np.random.default_rng()
+                for i in range(6):
+                    (self.near if i % 2 == 0 else self.far).append(
+                        thunder_clap(rng.uniform(0.03, 0.3) if i % 2 == 0 else rng.uniform(0.55, 0.9), rng))
+            threading.Thread(target=make, daemon=True).start()
         log("loaded loops:", ", ".join(self.loops) or "none", "| synth:", "yes" if self.synth else "no",
             "| thunder claps:", len(self.claps))
         self.gain = {k: 0.0 for k in list(LOOPS) + ["fade"]}
         self.t = 0.0
         self.next_strike = None
         self.thunder_now = None
-        self.pending = None   # (start_time, clap, gain, pan)
+        self.pending = []     # (start_time, clap, gain, pan)
         self.active = []      # [clap, pos, gain, pan]
 
     def _schedule(self, c, paused):
@@ -226,7 +271,7 @@ class Player:
             self.next_strike = float("inf")
         elif self.next_strike is None or self.next_strike == float("inf"):
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
-        if paused or not th["on"] or not self.claps or self.pending:
+        if paused or not th["on"] or not (self.claps or self.near):
             return
         if forced:
             strength = float(c.get("thunder_strength", 0.7))
@@ -238,13 +283,18 @@ class Player:
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
         else:
             return
+        if not self.claps:
+            # synthesized: near ones crack, far ones only rumble (already muffled)
+            pool = self.near if strength >= 0.5 or not self.far else self.far
+            self.pending.append((self.t + delay, random.choice(pool), 1.8 * (0.1 + 0.9 * strength), random.uniform(-0.5, 0.5)))
+            return
         clap = random.choice(self.claps)
         if strength < 0.5:
             # far away: muffled (the highs die out over distance) and quiet
             k = int(8 + 120 * (0.5 - strength))
             cs = np.cumsum(np.vstack([np.zeros((k, clap.shape[1]), clap.dtype), clap]), axis=0)
             clap = ((cs[k:] - cs[:-k]) / k).astype(np.float32)
-        self.pending = (self.t + delay, clap, 0.1 + 0.9 * strength, random.uniform(-0.5, 0.5))
+        self.pending.append((self.t + delay, clap, 0.1 + 0.9 * strength, random.uniform(-0.5, 0.5)))
 
     def block(self):
         c = self.cfg
@@ -275,10 +325,9 @@ class Player:
                 out += sig * np.linspace(g0, self.gain[layer], BLOCK, dtype=np.float32)[:, None]
 
         self._schedule(c, paused)
-        if self.pending and self.t >= self.pending[0]:
-            _, clap, g, pan = self.pending
-            self.active.append([clap, 0, g, pan])
-            self.pending = None
+        for p in [p for p in self.pending if self.t >= p[0]]:
+            self.pending.remove(p)
+            self.active.append([p[1], 0, p[2], p[3]])
         tv = float(c["thunder"]["volume"]) if c["thunder"]["on"] else 0.0
         for a in self.active:
             clap, pos, g, pan = a
@@ -288,7 +337,8 @@ class Player:
             a[1] = pos + BLOCK
         self.active = [a for a in self.active if a[1] < len(a[0])]
 
-        out *= float(c["master"]) * self.gain["fade"]
+        # the slider's 100 % = what used to be 25 % (user: full volume was far too loud)
+        out *= 0.25 * float(c["master"]) * self.gain["fade"]
         out = np.tanh(out * 1.1) / 1.1            # soft limit instead of clipping
         self.t += BLOCK / SR
         return (out * 32767.0).astype(np.int16).tobytes()

@@ -53,6 +53,7 @@ typedef struct {
     float grip;             // 0..1 how sticky this drop is: stops and stutters more
     float relax;            // how fast it rounds off after stopping, 1/s
     float lobeA, lobeK;     // bulge left by the last drop it swallowed: direction, strength
+    float layX, layY;       // its water strand is laid down up to here
     int alive;
 } Drop;
 
@@ -97,7 +98,7 @@ static struct {
     float dryT;                  // seconds without rain (roofs fold away)
     float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
-    float flash, flashT;
+    float flash, flashT, flashShown;
 
     Drop drops[MAX_DROPS]; int ndrops;
     Inst addD[MAX_INST]; int naddD;     // new droplets for the persistent layer
@@ -631,6 +632,7 @@ static Drop *new_drop(float x, float y, float r) {
     Drop *d = &S.drops[S.ndrops++];
     memset(d, 0, sizeof *d);
     d->x = x; d->y = y; d->r = r; d->alive = 1;
+    d->layX = x; d->layY = y;
     d->drift = (frand() - 0.5f) * 0.4f;
     d->budget = -1.0f;
     d->seed = frand();
@@ -702,6 +704,7 @@ static void brake(Drop *d) {
 
 static void start_slide(Drop *d, float budget) {
     d->vy = S.px * 8.0f;
+    d->layX = d->x; d->layY = d->y;
     d->budget = budget;
     d->stick = 0.0f;
     d->drift = CLAMP(d->drift + (frand() - 0.5f) * 0.3f, -0.6f, 0.6f);
@@ -827,6 +830,26 @@ static void simulate(float dt) {
                 for (int k = 1; k <= ns; k++) {
                     float f = (float)k / ns;
                     add_inst(S.erase, &S.nerase, xOld + (d->x - xOld) * f, yOld + (d->y - yOld) * f, d->r * 0.72f, 0, 0);
+                }
+                // Most sliding drops draw a water strand behind them, as on a
+                // real pane: it thins as the drop runs out of water, ends where
+                // it stops, and later beads up and dries (persistent layer).
+                // A few slide as clean drops. Laid one radius behind, where
+                // this frame's wipe doesn't reach.
+                if (fmodf(d->seed * 91.7f, 1.0f) < 0.75f) {
+                    float ey = yOld - d->r * 0.9f, len = ey - d->layY;
+                    if (len > 6.0f * d->r || len < -d->r) { d->layX = xOld; d->layY = ey; }   // jumped (merge): start anew
+                    else if (len > 0.0f) {
+                        float rs = d->r * 0.3f;
+                        int nk = MIN(24, 1 + (int)(len / (rs * 0.5f)));
+                        for (int k = 1; k <= nk; k++) {
+                            float f = (float)k / nk;
+                            add_inst(S.addD, &S.naddD, d->layX + (xOld - d->layX) * f, d->layY + len * f,
+                                     rs * (0.75f + 0.4f * frand()), 0.3f, 0.0f);
+                        }
+                        d->layX = xOld; d->layY = ey;
+                        d->r = sqrtf(MAX(d->r * d->r - 0.03f * rs * len, 0.0f));
+                    }
                 }
                 // leaves small drops behind and loses water doing so
                 if (d->trail > d->r * (1.0f + frand() * 1.5f)) {
@@ -1071,7 +1094,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     glUniform1i(glGetUniformLocation(p, "texH"), 0);
     glUniform2f(glGetUniformLocation(p, "res"), S.W, S.H);
     glUniform1f(glGetUniformLocation(p, "px"), S.px);
-    glUniform1f(glGetUniformLocation(p, "flash"), S.flash);
+    glUniform1f(glGetUniformLocation(p, "flash"), S.flashShown);
     if (!v->overlay) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, v->texWall);
@@ -1237,11 +1260,15 @@ static gboolean tick(gpointer d) {
         S.flashT -= dt;
         S.flash = S.flashT <= 0.0f ? 0.0f : S.flash * 0.8f + (fmodf(S.flashT, 0.22f) > 0.15f ? 0.2f : 0.0f);
     }
+    // the whole screen jumping to bright in one frame shows the compositor's
+    // tear line on the monitors it doesn't sync to: ease in over ~2 frames
+    S.flashShown += (S.flash - S.flashShown) * (S.flash > S.flashShown ? 0.6f : 0.8f);
+    if (S.flashShown < 0.002f) S.flashShown = 0.0f;
     // Power: the overlay over all windows makes the compositor redraw every
     // window below it, so above 20 fps it is drawn every second frame only.
     // When nothing moves (no rain, nothing sliding, no clouds, flashes, fades,
     // flowing roofs) the whole thing idles at 4 fps.
-    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f
+    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f
         || fabsf(S.fog - S.fogShown) > 0.003f;
     for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
     for (int i = 0; i < S.nroofs; i++) {
