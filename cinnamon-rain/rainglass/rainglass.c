@@ -19,7 +19,7 @@
 //   PAUSE <0|1>
 //   FLASH <strength>
 //   STORM <0|1> <dir -1|1>              storm clouds come in / move on
-//   BOLT <strength>                      lightning (in the clouds, sometimes a visible channel)
+//   BOLT <strength> [visible] [x]        lightning: visible = a channel in view and a real flash, else a faint glow
 //   LIGHT <day> <warm> <sun> <bow>       time of day, low warm sun, sunshine after rain, rainbow (0..1)
 //   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px), bottom to top
 //   XIDS <n> (<xid> <cw> <ch>)*          the same windows' X ids and client sizes (for Ambilight)
@@ -105,7 +105,7 @@ static struct {
     float dryT;                  // seconds without rain (roofs fold away)
     float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
-    float flash, flashT, flashShown;
+    float flash, flashT, flashShown, flashPeak;
 
     Drop drops[MAX_DROPS]; int ndrops;
     Node nodes[MAX_NODES]; int nnodes;  // streams in heavy rain
@@ -1523,7 +1523,9 @@ static gboolean tick(gpointer d) {
     }
     if (S.flashT > 0.0f) {
         S.flashT -= dt;
-        S.flash = S.flashT <= 0.0f ? 0.0f : S.flash * 0.8f + (fmodf(S.flashT, 0.22f) > 0.15f ? 0.2f : 0.0f);
+        // re-strokes: a bolt in view makes the whole screen flicker, an
+        // unseen one (peak below 0.1) only pulses faintly
+        S.flash = S.flashT <= 0.0f ? 0.0f : S.flash * 0.8f + (fmodf(S.flashT, 0.22f) > 0.15f ? (S.flashPeak >= 0.1f ? 0.2f : 0.5f * S.flashPeak) : 0.0f);
     }
     // the whole screen jumping to bright in one frame shows the compositor's
     // tear line on the monitors it doesn't sync to: ease in over ~2 frames
@@ -1644,7 +1646,8 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.paused = atoi(tok[1]) != 0;
         S.lastUs = 0;
     } else if (tok[0] && !strcmp(tok[0], "FLASH") && tok[1]) {
-        S.flash = 0.15f + 0.35f * CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
+        float s = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
+        S.flash = S.flashPeak = 0.05f + 0.35f * s * s;
         S.flashT = 0.45f;
         wake();
     } else if (tok[0] && !strcmp(tok[0], "STORM") && tok[1]) {
@@ -1659,13 +1662,16 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         float a = MAX(S.cTrail, 0.0f) + 0.1f * S.W, b = MIN(S.cLead, (float)S.W) - 0.15f * S.W;
         float u = b > a ? a + frand() * (b - a) : CLAMP(S.cLead - 0.3f * S.H, 0.0f, (float)S.W);
         S.bolt[0] = S.cdir > 0 ? u : S.W - u;
-        if (tok[2]) { S.bolt[0] = (float)g_ascii_strtod(tok[2], NULL); b = a + 1.0f; }   // test: at this x
+        int vis = tok[2] ? atoi(tok[2]) : frand() < 0.45f + 0.5f * s;
+        if (tok[2] && tok[3]) { S.bolt[0] = (float)g_ascii_strtod(tok[3], NULL); b = a + 1.0f; }   // test: at this x
         S.bolt[1] = floorf(frand() * 997.0f);
         S.bolt[2] = 0.0f;
         S.bolt[3] = 0.5f + 0.5f * s;
-        S.boltVis = (b > a && (tok[2] || frand() < 0.45f + 0.5f * s)) ? 1.0f : 0.0f;
+        S.boltVis = (b > a && vis) ? 1.0f : 0.0f;
         wake();
-        S.flash = 0.1f + 0.3f * s;
+        // seen: the whole screen flashes and flickers with the re-strokes;
+        // unseen (behind the clouds / far off): only a faint glow
+        S.flash = S.flashPeak = S.boltVis > 0.5f ? 0.1f + 0.3f * s : 0.03f + 0.04f * s;
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "LIGHT") && g_strv_length(tok) >= 5) {
         for (int i = 0; i < 4; i++) S.light[i] = CLAMP((float)g_ascii_strtod(tok[i + 1], NULL), 0.0f, 1.0f);

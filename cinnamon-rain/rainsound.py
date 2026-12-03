@@ -23,6 +23,7 @@ import random
 import signal
 import subprocess
 import threading
+import time
 import sys
 import wave
 
@@ -275,7 +276,16 @@ def clap_pools(claps, rng):
             y = glass(thunder_clap(d, rng))
             pools["near" if i % 2 == 0 else "far"].append((y / (np.abs(y).max() + 1e-9) * (1.0 if i % 2 == 0 else 0.4)).astype(np.float32))
         pools["mid"] = pools["far"]
+    # each entry -> (samples, onset): where the clap becomes audible (the
+    # first sample at 10 % of its peak), so thunder can be timed to it
+    for name in pools:
+        pools[name] = [(y, int(np.argmax(np.abs(y).max(1) > 0.1 * np.abs(y).max()))) for y in pools[name]]
     return pools
+
+
+def sound_delay(km):
+    """Seconds from a strike km away to its thunder: sound travels 343 m/s."""
+    return km / 0.343
 
 
 class Player:
@@ -301,6 +311,7 @@ class Player:
         self.next_strike = None
         self.thunder_now = None
         self.pending = []     # (start_time, clap, gain, pan)
+        self.t0 = None        # wall clock (time.time()) at which player time 0 is heard
         self.active = []      # [clap, pos, gain, pan]
 
     def _schedule(self, c, paused):
@@ -318,17 +329,26 @@ class Player:
         if paused or not th["on"] or not self.pools:
             return
         if forced:
+            # the extension's bolt: it says when and how far away it struck
             strength = float(c.get("thunder_strength", 0.7))
-            delay = 0.0
+            km = float(c.get("thunder_km", 9.0 * (1.0 - strength)))
+            at = float(c.get("thunder_at", 0)) or time.time()
+            heard = at + sound_delay(km)                 # wall clock
+            start = heard - (self.t0 if self.t0 is not None else time.time() - self.t)
         elif self.t >= self.next_strike:
             strength = random.uniform(0.2, 1.0)
+            km = 9.0 * (1.0 - strength)
             print("FLASH %.2f" % strength, flush=True)
-            delay = 0.3 + (1.0 - strength) * 2.7     # far away: later and quieter
+            start = self.t + sound_delay(km)
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
         else:
             return
-        pool = self.pools["near" if strength >= 0.6 else "mid" if strength >= 0.3 else "far"]
-        self.pending.append((self.t + delay, random.choice(pool), 4.0 * (0.3 + 0.7 * strength), random.uniform(-0.5, 0.5)))
+        pool = self.pools["near" if km < 1.5 else "mid" if km < 4.5 else "far"]
+        if km < 0.7:
+            pool = pool[0::3]     # right overhead: only the biggest version (0.88 speed)
+        clap, onset = random.choice(pool)
+        # start so that the clap's onset lands on its moment (or now, if late)
+        self.pending.append((max(self.t, start - onset / SR), clap, 4.0 * (0.3 + 0.7 * strength), random.uniform(-0.5, 0.5)))
 
     def block(self):
         c = self.cfg
@@ -359,15 +379,18 @@ class Player:
                 out += sig * np.linspace(g0, self.gain[layer], BLOCK, dtype=np.float32)[:, None]
 
         self._schedule(c, paused)
-        for p in [p for p in self.pending if self.t >= p[0]]:
+        end = self.t + BLOCK / SR
+        for p in [p for p in self.pending if p[0] < end]:
             self.pending.remove(p)
-            self.active.append([p[1], 0, p[2], p[3]])
+            # sample-exact start inside this block (negative position = not yet)
+            self.active.append([p[1], -int(max(0.0, p[0] - self.t) * SR), p[2], p[3]])
         tv = float(c["thunder"]["volume"]) if c["thunder"]["on"] else 0.0
         for a in self.active:
             clap, pos, g, pan = a
-            seg = clap[pos:pos + BLOCK]
+            seg = clap[max(pos, 0):pos + BLOCK]
+            o = max(-pos, 0)
             panv = np.array([1.0 - max(pan, 0.0), 1.0 + min(pan, 0.0)], dtype=np.float32)
-            out[:len(seg)] += seg * g * tv * panv
+            out[o:o + len(seg)] += seg * g * tv * panv
             a[1] = pos + BLOCK
         self.active = [a for a in self.active if a[1] < len(a[0])]
 
@@ -387,19 +410,32 @@ def run_live(cfg_path):
     signal.signal(signal.SIGTERM, lambda *a: stop.__setitem__(0, True))
     signal.signal(signal.SIGINT, lambda *a: stop.__setitem__(0, True))
     parent = os.getppid()   # user systemd is a subreaper, so an orphan's ppid isn't always 1
-    mtime, last_poll = None, -1.0
+    # Keep the pipe to pw-play short (4 blocks, ~0.17 s; enough slack for
+    # numpy hiccups), so thunder can be timed to the strike. latency = the
+    # pipe plus pw-play's own buffer and the device (measured).
+    pipe = BLOCK * 4 * 4
+    try:
+        import fcntl
+        pipe = fcntl.fcntl(proc.stdin.fileno(), 1031, pipe)   # F_SETPIPE_SZ
+    except Exception:
+        pipe = 65536
+    latency = pipe / 4 / SR + 0.1
+    mtime = None
     try:
         while not stop[0] and os.getppid() == parent and proc.poll() is None:
-            if player.t - last_poll >= 0.3:
-                last_poll = player.t
-                try:
-                    m = os.stat(cfg_path).st_mtime
-                except OSError:
-                    m = mtime
-                if m != mtime:
-                    mtime = m
-                    player.cfg = load_config(cfg_path, player.cfg)
+            try:
+                m = os.stat(cfg_path).st_mtime
+            except OSError:
+                m = mtime
+            if m != mtime:
+                mtime = m
+                player.cfg = load_config(cfg_path, player.cfg)
             proc.stdin.write(player.block())
+            proc.stdin.flush()
+            # the end of what was just written is heard after `latency`:
+            # wall clock of player time 0 (follows drift, jumps after a stall)
+            t0 = time.time() + latency - player.t
+            player.t0 = t0 if player.t0 is None or abs(t0 - player.t0) > 0.15 else player.t0 + (t0 - player.t0) * 0.05
     except (BrokenPipeError, OSError):
         pass
     finally:

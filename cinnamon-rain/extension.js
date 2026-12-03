@@ -414,19 +414,26 @@ class Controller {
             this._boltId = 0;
             if (!this._wx.storm || !this.lightning || !this.settings)
                 return GLib.SOURCE_REMOVE;
+            // Where it strikes decides everything: an overhead storm strikes
+            // 0.3-6 km away (mostly close), an approaching one further off.
+            // Close strikes come down in view (a visible channel and a real
+            // flash); far ones only light the clouds a little. Loudness falls
+            // with distance.
             let near = this._near();
-            let strength = (0.35 + 0.65 * Math.random()) * (0.2 + 0.8 * near);
+            let km = 0.3 + 6 * (1 - near) + Math.pow(Math.random(), 1.6) * (5.5 + 4 * (1 - near));
+            let visible = km < 3 && Math.random() < 0.85;
+            let strength = Math.max(0.1, Math.min(1, 1 - km / 9));
             if (this._effect && this._effect.bolt)
-                this._effect.bolt(strength);
+                this._effect.bolt(strength, visible);
             else
-                this.flash(strength);
-            let delay = 0.3 + (1 - strength) * 6 + Math.random() * (1 + 3 * (1 - near));
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.round(delay * 1000), () => {
-                this._thunderCount++;
-                this._thunderStrength = strength;
-                if (this._soundUpd) this._soundUpd();
-                return GLib.SOURCE_REMOVE;
-            });
+                this.flash(visible ? strength : 0.1);
+            // the sound player times the thunder itself (km / 343 m/s after
+            // this moment, its own buffering taken off)
+            this._thunderCount++;
+            this._thunderStrength = strength;
+            this._thunderKm = km;
+            this._thunderAt = GLib.get_real_time() / 1e6;
+            if (this._soundUpd) this._soundUpd();
             this._armBolt();
             return GLib.SOURCE_REMOVE;
         });
@@ -688,8 +695,8 @@ class PhysicsRain {
         this._send("FLASH " + strength.toFixed(2));
     }
 
-    bolt(strength) {
-        this._send("BOLT " + strength.toFixed(2));
+    bolt(strength, visible) {
+        this._send("BOLT " + strength.toFixed(2) + " " + (visible ? 1 : 0));
     }
 }
 
@@ -860,6 +867,8 @@ class SoundEngine {
             thunder: { on: !!c.soundThunder, volume: c.soundThunderVolume, frequency: 0 },
             thunder_now: c._thunderCount || 0,
             thunder_strength: c._thunderStrength || 0.7,
+            thunder_km: c._thunderKm || 2,
+            thunder_at: c._thunderAt || 0,
         };
         try {
             GLib.file_set_contents(this._cfgPath, JSON.stringify(cfg));  // atomic
