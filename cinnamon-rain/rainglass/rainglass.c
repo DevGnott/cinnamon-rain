@@ -60,6 +60,9 @@ typedef struct {
 
 typedef struct { float x, y, r, stretch, bend; } Inst;
 
+#define MAX_NODES 12000
+typedef struct { float x, y, w, w0, rate; } Node;   // a point of a stream: width now, width laid (< 0 = taken up), thinning px/s
+
 typedef struct {
     int id;
     float x, y, w, h;       // the window under the roof
@@ -102,6 +105,7 @@ static struct {
     float flash, flashT, flashShown;
 
     Drop drops[MAX_DROPS]; int ndrops;
+    Node nodes[MAX_NODES]; int nnodes;  // streams in heavy rain
     Inst addD[MAX_INST]; int naddD;     // new droplets for the persistent layer
     Inst erase[MAX_INST]; int nerase;   // wipe discs (sliding drops)
     Inst big[MAX_INST]; int nbig;
@@ -653,6 +657,69 @@ static void add_inst(Inst *arr, int *n, float x, float y, float r, float s, floa
 #define GRID 64
 static int grid_head[GRID * GRID], grid_next[MAX_DROPS];
 
+// Streams (heavy rain). A sliding drop lays nodes behind it, as wide as
+// itself. The water drains down the stream, so each node thins with age:
+// the top (oldest) part goes first and the thinning runs downward. Below a
+// minimum the film breaks into a row of small resting beads. Drops that
+// cross a stream take its water up instead of wiping it, are drawn toward
+// it and follow it; growing that way they speed up or split (see break).
+static int node_head[GRID * GRID], node_next[MAX_NODES], node_grid_ok;
+
+static void lay_node(float x, float y, float w, float T) {
+    if (S.nnodes < MAX_NODES) S.nodes[S.nnodes++] = (Node){ x, y, w, w, w / T };
+}
+
+static void update_nodes(float dt) {
+    float P = S.px;
+    int n = 0;
+    for (int i = 0; i < S.nnodes; i++) {
+        Node *k = &S.nodes[i];
+        if (k->w0 < 0.0f) continue;                       // taken up by a drop
+        k->w -= k->rate * dt;
+        if (k->w < 0.35f * k->w0 || k->w < 1.2f * P) {
+            if (frand() < 0.25f)                          // beads up: about one bead per four widths
+                new_drop(k->x + (frand() - 0.5f) * k->w0 * 0.5f, k->y, MAX(1.2f * P, k->w0 * (0.2f + 0.25f * frand())));
+            continue;
+        }
+        S.nodes[n++] = *k;
+    }
+    S.nnodes = n;
+    float cw = S.W / (float)GRID, ch = S.H / (float)GRID;
+    for (int i = 0; i < GRID * GRID; i++) node_head[i] = -1;
+    for (int i = 0; i < n; i++) {
+        int gx = CLAMP((int)(S.nodes[i].x / cw), 0, GRID - 1), gy = CLAMP((int)(S.nodes[i].y / ch), 0, GRID - 1);
+        node_next[i] = node_head[gy * GRID + gx];
+        node_head[gy * GRID + gx] = i;
+    }
+    node_grid_ok = 1;
+    for (int i = 0; i < n; i++)
+        add_inst(S.big, &S.nbig, S.nodes[i].x, S.nodes[i].y, S.nodes[i].w, 0.6f, 0.0f);
+}
+
+// a sliding drop meets stream water ahead or beside it: takes it up, is
+// pulled toward it; water a little further ahead draws it over
+static void absorb_nodes(Drop *d) {
+    if (!node_grid_ok) return;
+    float cw = S.W / (float)GRID, ch = S.H / (float)GRID, pull = 0.0f;
+    int gx = CLAMP((int)(d->x / cw), 0, GRID - 1), gy = CLAMP((int)(d->y / ch), 0, GRID - 1);
+    for (int oy = -1; oy <= 1; oy++) for (int ox = -1; ox <= 1; ox++) {
+        int cx = gx + ox, cy = gy + oy;
+        if (cx < 0 || cy < 0 || cx >= GRID || cy >= GRID) continue;
+        for (int j = node_head[cy * GRID + cx]; j >= 0; j = node_next[j]) {
+            Node *k = &S.nodes[j];
+            if (k->w0 < 0.0f || k->y < d->y - d->r * 0.5f) continue;   // gone, or behind it (its own stream)
+            float dx = k->x - d->x, dy = k->y - d->y, reach = d->r + k->w * 0.5f;
+            if (dx * dx + dy * dy < reach * reach) {
+                d->r = sqrtf(d->r * d->r + 0.1f * k->w * k->w);
+                d->x += dx * 0.25f;
+                k->w0 = -1.0f;
+            } else if (fabsf(dx) < 3.0f * d->r && dy < 4.0f * d->r)
+                pull += dx / (fabsf(dx) + d->r);
+        }
+    }
+    if (pull != 0.0f) d->drift = CLAMP(d->drift + CLAMP(pull, -1.0f, 1.0f) * 0.15f, -0.6f, 0.6f);
+}
+
 static void merge_pass(void) {
     float cw = S.W / (float)GRID, ch = S.H / (float)GRID;
     for (int i = 0; i < GRID * GRID; i++) grid_head[i] = -1;
@@ -842,26 +909,24 @@ static void simulate(float dt) {
                     float f = (float)k / ns;
                     add_inst(S.erase, &S.nerase, xOld + (d->x - xOld) * f, yOld + (d->y - yOld) * f, d->r * 0.72f, 0, 0);
                 }
-                // Most sliding drops draw a water strand behind them, as on a
-                // real pane: it thins as the drop runs out of water, ends where
-                // it stops, and later beads up and dries (persistent layer).
-                // A few slide as clean drops. Laid one radius behind, where
-                // this frame's wipe doesn't reach.
+                // a stream drop lays its stream (nodes) one radius behind itself
                 if (strand) {
                     float ey = yOld - d->r * 0.9f, len = ey - d->layY;
                     if (len > 6.0f * d->r || len < -d->r) { d->layX = xOld; d->layY = ey; }   // jumped (merge): start anew
                     else if (len > 0.0f) {
                         float rs = d->r * 0.9f;                       // as wide as the drop
                         int nk = MIN(24, 1 + (int)(len / rs));
+                        // drains in a few seconds; slower when rain keeps feeding it
+                        float T = (2.5f + 4.0f * fmodf(d->seed * 17.3f, 1.0f)) * (1.0f + S.rain);
                         for (int k = 1; k <= nk; k++) {
                             float f = (float)k / nk;
-                            add_inst(S.addD, &S.naddD, d->layX + (xOld - d->layX) * f, d->layY + len * f,
-                                     rs * (0.75f + 0.4f * frand()), 0.6f, 0.0f);   // stretched: joins up without piling high
+                            lay_node(d->layX + (xOld - d->layX) * f, d->layY + len * f, rs * (0.75f + 0.4f * frand()), T);
                         }
                         d->layX = xOld; d->layY = ey;
                         d->r = sqrtf(MAX(d->r * d->r - 0.01f * d->r * len, 0.0f));
                     }
                 }
+                absorb_nodes(d);
                 // leaves small drops behind and loses water doing so
                 if (d->trail > d->r * (1.0f + frand() * 1.5f)) {
                     d->trail = 0.0f;
@@ -900,6 +965,7 @@ static void simulate(float dt) {
         if (d->r < 1.0f * P || d->y - d->r * 4.0f > S.H) d->alive = 0;
     }
     merge_pass();
+    update_nodes(dt);
 
     // compact and build the height bumps. Several bumps per drop: they sum
     // up into one organic water body instead of a perfect circle/teardrop.
@@ -1279,7 +1345,7 @@ static gboolean tick(gpointer d) {
     // window below it, so above 20 fps it is drawn every second frame only.
     // When nothing moves (no rain, nothing sliding, no clouds, flashes, fades,
     // flowing roofs) the whole thing idles at 4 fps.
-    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f
+    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f || S.nnodes > 0
         || fabsf(S.fog - S.fogShown) > 0.003f;
     for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
     for (int i = 0; i < S.nroofs; i++) {
