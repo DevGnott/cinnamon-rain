@@ -1,0 +1,617 @@
+// Regen am Fenster: rain on a window pane (the rainglass renderer), with
+// weather, wind, roofs over windows and rain/thunder sound (rainsound.py).
+const Clutter = imports.gi.Clutter;
+const GLib = imports.gi.GLib;
+const Gio = imports.gi.Gio;
+const GObject = imports.gi.GObject;
+const Meta = imports.gi.Meta;
+const Main = imports.ui.main;
+const Settings = imports.ui.settings;
+
+const UUID = "cinnamon-rain";
+const SOUND_RETRY_S = 10;
+
+var ctl = null;   // var: reachable from Looking Glass for debugging
+let extPath = "";
+
+function init(metadata) {
+    extPath = metadata.path;
+}
+
+function enable() {
+    try {
+        ctl = new Controller();
+        ctl.enable();
+    } catch (e) {
+        global.logError(e);
+    }
+}
+
+function disable() {
+    if (!ctl)
+        return;
+    try {
+        ctl.disable();
+    } catch (e) {
+        global.logError(e);
+    }
+    ctl = null;
+}
+
+// Is a fullscreen window open that should pause us? mode: "any" | "games" | "never"
+function fullscreenBlocks(mode) {
+    if (mode === "never")
+        return false;
+    for (let a of global.get_window_actors()) {
+        let w = a.meta_window;
+        if (w && w.is_fullscreen() && (mode === "any" || isGame(w)))
+            return true;
+    }
+    return false;
+}
+
+// heuristic: Steam/Proton/Wine/launcher games and Minecraft, not browsers or video players
+const GAME_RE = /steam_app|\.exe|wine|proton|gamescope|lutris|heroic|minecraft|retroarch|unity|unreal|godot/;
+function isGame(w) {
+    let cls = ((w.get_wm_class() || "") + " " + (w.get_wm_class_instance() || "")).toLowerCase();
+    if (GAME_RE.test(cls))
+        return true;
+    try {
+        let [ok, b] = GLib.file_get_contents("/proc/" + w.get_pid() + "/cmdline");
+        if (ok && /steamapps|proton|wine|\.exe|lutris|heroic|minecraft/.test(new TextDecoder().decode(b).toLowerCase()))
+            return true;
+    } catch (e) {}
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+class Controller {
+    enable() {
+        this._effect = null;
+        this._rebuildId = 0;
+        this._sound = new SoundEngine(this);
+        this.settings = new Settings.ExtensionSettings(this, UUID);
+
+        const visual = () => this._rebuild();
+        const sound = () => this._sound.update();
+        const both = () => { this._rebuild(); this._sound.update(); };
+        // the glass shader reads these live, no rebuild needed
+        const live = () => { if (this._effect && this._effect.updateParams) this._effect.updateParams(); };
+
+        this.settings.bind("active", "active", both);
+        this.settings.bind("effect", "effect", both);
+        this.settings.bind("layer", "layer", visual);
+        this._live = live;
+        this._soundUpd = sound;
+        // a change by hand always applies, also in random weather: the
+        // wandering value starts over from the new setting
+        const mine = key => { if (this._wd) delete this._wd[key]; if (this._wx) this._wx.sent = ""; };
+        this.settings.bind("rain-strength", "rainStrength", () => {
+            mine("rain");
+            // turning the amount during a dry spell means: I want rain now
+            let w = this._wx;
+            if (w && this.weather === "random" && !w.raining) {
+                let now = GLib.get_monotonic_time() / 1e6;
+                w.raining = true;
+                w.spell = 1;
+                w.until = now + Math.max(60, this.weatherWet * 60);
+            }
+            if (w) w.snap = true;
+            this._weatherTick(false);
+        });
+        // weather: rain on/off/random, wind
+        this._wx = { raining: true, until: 0, level: 1, target: 1, spell: 1, sent: "" };
+        this.settings.bind("weather", "weather", () => this._weatherTick(true));
+        this.settings.bind("weather-dry", "weatherDry", null);
+        this.settings.bind("weather-wet", "weatherWet", null);
+        this.settings.bind("weather-random", "weatherRandom", null);
+        this.settings.bind("wind", "wind", () => { mine("wind"); live(); });
+        this.settings.bind("wind-gusts", "windGusts", live);
+        this._wx.level = this._wx.target = this.weather === "off" ? 0 : 1;
+        this._wxTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            this._weatherTick(false);
+            return GLib.SOURCE_CONTINUE;
+        });
+        this.settings.bind("rain-speed", "rainSpeed", live);
+        this.settings.bind("fog", "fog", () => { mine("fog"); live(); });
+        this.settings.bind("fps", "fps", visual);
+        this.settings.bind("pause-mode", "pauseMode", () => { if (this._effect) this._effect.onFullscreenChanged(); });
+        this.settings.bind("lightning", "lightning", null);
+        for (let [key, prop] of [
+            ["sound-on", "soundOn"], ["sound-master", "soundMaster"], ["sound-mute-fullscreen", "soundMuteFullscreen"],
+            ["sound-rain", "soundRain"], ["sound-rain-volume", "soundRainVolume"],
+            ["sound-patter", "soundPatter"], ["sound-patter-volume", "soundPatterVolume"],
+            ["sound-drips", "soundDrips"], ["sound-drips-volume", "soundDripsVolume"],
+            ["sound-wind", "soundWind"], ["sound-wind-volume", "soundWindVolume"],
+            ["sound-thunder", "soundThunder"], ["sound-thunder-volume", "soundThunderVolume"],
+            ["thunder-frequency", "thunderFrequency"], ["thunder-now", "thunderNow"]])
+            this.settings.bind(key, prop, sound);
+
+        this._fsId = global.display.connect("in-fullscreen-changed", () => {
+            if (this._effect)
+                this._effect.onFullscreenChanged();
+            this._sound.update();
+        });
+        this._monId = Main.layoutManager.connect("monitors-changed", visual);
+
+        // roof over the focused window (physics rain, "over all windows")
+        this._roofed = new Set();   // MetaWindow stable sequence numbers
+        this.settings.bind("roof-key", "roofKey", () => this._bindRoofKey());
+        this._bindRoofKey();
+
+        this._build();
+        this._sound.update();
+    }
+
+    // how hard it rains right now: the amount setting times the weather
+    // In "random" weather, amount, fog and wind wander slowly around the
+    // settings; otherwise the settings apply as they are.
+    get rainNow() {
+        return this._drift("rain", this.rainStrength) * this._wx.level;
+    }
+    get fogNow() {
+        return this._drift("fog", this.fog);
+    }
+    get windNow() {
+        return this._drift("wind", this.wind);
+    }
+    _drift(key, base) {
+        let d = this._wd && this._wd[key];
+        return this.weather === "random" && d ? d.v : base;
+    }
+
+    // One slowly wandering value: every 1-4 minutes it picks a new goal near
+    // where it is (how far: weather-random), pulled a bit back towards the
+    // setting, and glides there at most 15 % of its range per minute.
+    _wander(key, base, lo, hi, now) {
+        this._wd = this._wd || {};
+        let d = this._wd[key];
+        if (!d || this.weather !== "random") {
+            // fresh start (or a change by hand): stay put for a while first
+            this._wd[key] = { v: base, target: base, next: now + 60 + Math.random() * 180 };
+            return;
+        }
+        if (now >= d.next) {
+            let spread = (hi - lo) * (0.08 + 0.3 * this.weatherRandom);
+            d.target = Math.max(lo, Math.min(hi, d.v + (Math.random() * 2 - 1) * spread + 0.3 * (base - d.v)));
+            d.next = now + 60 + Math.random() * 180;
+        }
+        let rate = (hi - lo) * 0.15 / 60 * 2;   // per 2 s tick
+        d.v += Math.max(-rate, Math.min(rate, d.target - d.v));
+    }
+
+    // Weather, every 2 s. "random" alternates dry and rainy spells; their
+    // lengths and the strength of each shower vary with weather-random.
+    // Rain fades in and out over about 1.5 minutes.
+    _weatherTick(changed) {
+        let w = this._wx, now = GLib.get_monotonic_time() / 1e6;
+        if (this.weather === "random") {
+            let rnd = this.weatherRandom;
+            if (now >= w.until) {
+                let dry = this.weatherDry * 60, wet = this.weatherWet * 60;
+                w.raining = w.until ? !w.raining : Math.random() < wet / (wet + dry);
+                let len = (w.raining ? wet : dry) * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
+                w.until = now + Math.max(30, len);
+                w.spell = 1 - rnd * 0.7 * Math.random();
+            }
+            // showers come and go a little even while it rains
+            w.target = w.raining ? w.spell * (1 - 0.3 * rnd * (0.5 + 0.5 * Math.sin(now / 37))) : 0;
+        } else {
+            w.until = 0;
+            w.target = this.weather === "off" ? 0 : 1;
+        }
+        let step = (changed && this.weather !== "random") || w.snap ? 1 : 2 / 90;
+        w.snap = false;
+        w.level += Math.max(-step, Math.min(step, w.target - w.level));
+        this._wander("rain", this.rainStrength, 0.05, 1, now);
+        this._wander("fog", this.fog, 0, 1, now);
+        this._wander("wind", this.wind, -1, 1, now);
+        let sig = [this.rainNow, this.fogNow, this.windNow].map(v => v.toFixed(2)).join(" ");
+        if (sig !== w.sent) {
+            w.sent = sig;
+            this._live();
+            this._soundUpd();
+        }
+    }
+
+    _bindRoofKey() {
+        Main.keybindingManager.removeHotKey("cinnamon-rain-roof");
+        if (this.roofKey)
+            Main.keybindingManager.addHotKey("cinnamon-rain-roof", this.roofKey, () => {
+                let w = global.display.focus_window;
+                if (!w)
+                    return;
+                let id = w.get_stable_sequence();
+                if (this._roofed.has(id))
+                    this._roofed.delete(id);
+                else
+                    this._roofed.add(id);
+            });
+    }
+
+    disable() {
+        if (this._rebuildId)
+            GLib.source_remove(this._rebuildId);
+        this._rebuildId = 0;
+        global.display.disconnect(this._fsId);
+        Main.layoutManager.disconnect(this._monId);
+        Main.keybindingManager.removeHotKey("cinnamon-rain-roof");
+        if (this._wxTimer)
+            GLib.source_remove(this._wxTimer);
+        this._wxTimer = 0;
+        this._sound.stop();
+        this._destroyEffect();
+        this.settings.finalize();
+        this.settings = null;
+    }
+
+    _build() {
+        this._destroyEffect();
+        if (!this.active)
+            return;
+        this._effect = this.effect === "rain" ? new GlassRain(this) : new PhysicsRain(this);
+        try {
+            this._effect.build();
+        } catch (e) {
+            global.logError(e);
+            this._destroyEffect();
+        }
+    }
+
+    _destroyEffect() {
+        if (!this._effect)
+            return;
+        try {
+            this._effect.destroy();
+        } catch (e) {
+            global.logError(e);
+        }
+        this._effect = null;
+    }
+
+    // debounced: dragging a slider fires dozens of changes
+    _rebuild() {
+        if (this._rebuildId || !this.settings)
+            return;
+        this._rebuildId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            this._rebuildId = 0;
+            if (this.settings)
+                this._build();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    flash(strength) {
+        if (this.lightning && this._effect && this._effect.flash)
+            this._effect.flash(strength);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rain with real drop physics: the separate rainglass program (C/OpenGL) draws
+// a desktop-level window under the icons. We drive it over its stdin; when
+// stdin closes it quits, so it can never outlive the extension.
+class PhysicsRain {
+    constructor(ctl) {
+        this._ctl = ctl;
+        this._proc = null;
+        this._in = null;
+    }
+
+    build() {
+        let bin = GLib.build_filenamev([extPath, "rainglass", "rainglass"]);
+        if (!GLib.file_test(bin, GLib.FileTest.IS_EXECUTABLE))
+            throw new Error("rainglass is not built: run rainglass/build.sh");
+        this._above = this._ctl.layer === "above";
+        this._proc = Gio.Subprocess.new(this._above ? [bin, "--above"] : [bin], Gio.SubprocessFlags.STDIN_PIPE);
+        this._in = this._proc.get_stdin_pipe();
+        this.updateParams();
+        this.onFullscreenChanged();
+        // over all windows: tell it where windows and roofs are, a few times a second
+        if (this._above)
+            this._winTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                this._sendWindows();
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _sendWindows() {
+        let ws = global.workspace_manager.get_active_workspace();
+        let wins = [], roofs = [], alive = new Set();
+        for (let a of global.get_window_actors()) {
+            let w = a.meta_window;
+            if (!w || w.minimized || !w.located_on_workspace(ws))
+                continue;
+            if (w.get_window_type() === Meta.WindowType.DESKTOP || /rainglass/i.test(w.get_wm_class() || ""))
+                continue;
+            let r = w.get_frame_rect();
+            let id = w.get_stable_sequence();
+            alive.add(id);
+            wins.push(r);
+            // roof: switched on with the hotkey, or automatically in fullscreen
+            if (this._ctl._roofed.has(id) || w.is_fullscreen())
+                roofs.push(id + " " + r.x + " " + r.y + " " + r.width + " " + r.height);
+        }
+        // forget roofs of windows that were closed
+        for (let id of this._ctl._roofed)
+            if (!alive.has(id) && !global.get_window_actors().some(a => a.meta_window && a.meta_window.get_stable_sequence() === id))
+                this._ctl._roofed.delete(id);
+        wins.sort((a, b) => b.width * b.height - a.width * a.height);
+        let w16 = wins.slice(0, 16);
+        let msg = "WINS " + w16.length + w16.map(r => " " + r.x + " " + r.y + " " + r.width + " " + r.height).join("") + "\n" +
+                  "ROOFS " + roofs.slice(0, 16).length + roofs.slice(0, 16).map(s => " " + s).join("");
+        if (msg !== this._lastMsg) {
+            this._lastMsg = msg;
+            this._send(msg);
+        }
+    }
+
+    destroy() {
+        if (this._winTimer)
+            GLib.source_remove(this._winTimer);
+        this._winTimer = 0;
+        if (this._in) {
+            try { this._in.close(null); } catch (e) {}
+        }
+        this._in = null;
+        let proc = this._proc;
+        this._proc = null;
+        // closing stdin makes it quit; make sure after a moment
+        if (proc)
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+                try { proc.force_exit(); } catch (e) {}
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _send(line) {
+        if (!this._in)
+            return;
+        try {
+            this._in.write_all(new TextEncoder().encode(line + "\n"), null);
+        } catch (e) {
+            global.logError("rainglass: " + e);
+            this._in = null;
+        }
+    }
+
+    updateParams() {
+        let c = this._ctl;
+        this._send("CFG " + [c.rainNow.toFixed(3), c.rainSpeed, c.fogNow.toFixed(3), c.fps, global.ui_scale || 1, c.windNow.toFixed(3), c.windGusts].join(" "));
+    }
+
+    onFullscreenChanged() {
+        this._send("PAUSE " + (fullscreenBlocks(this._ctl.pauseMode) ? 1 : 0));
+    }
+
+    flash(strength) {
+        this._send("FLASH " + strength.toFixed(2));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rain on glass: a fragment shader on the wallpaper actor. The wallpaper is
+// only visible where no window covers it, so windows stay clean by design.
+class GlassRain {
+    constructor(ctl) {
+        this._ctl = ctl;
+        this._fx = null;
+        this._timer = 0;
+        this._flashTimer = 0;
+        this._flash = 0;
+    }
+
+    build() {
+        let [ok, src] = GLib.file_get_contents(GLib.build_filenamev([extPath, "glass.frag"]));
+        if (!ok)
+            throw new Error("glass.frag not readable");
+        this._fx = new Clutter.ShaderEffect({ shader_type: Clutter.ShaderType.FRAGMENT_SHADER });
+        this._fx.set_shader_source(new TextDecoder().decode(src));
+        this._actor = global.background_actor;
+        this._actor.add_effect_with_name("cinnamon-rain-glass", this._fx);
+        this._t0 = GLib.get_monotonic_time();
+        this._tOffset = Math.random() * 1000;
+        this.updateParams();
+        this.onFullscreenChanged();
+    }
+
+    destroy() {
+        this._stopTimer();
+        if (this._flashTimer)
+            GLib.source_remove(this._flashTimer);
+        this._flashTimer = 0;
+        if (this._fx && this._actor)
+            this._actor.remove_effect(this._fx);
+        this._fx = null;
+    }
+
+    // GJS can't pass vec2/arrays to set_uniform_value, so only floats
+    _set(name, x) {
+        let v = new GObject.Value();
+        v.init(GObject.TYPE_FLOAT);
+        v.set_float(x);
+        this._fx.set_uniform_value(name, v);
+    }
+
+    updateParams() {
+        if (!this._fx)
+            return;
+        let c = this._ctl;
+        this._set("resx", this._actor.width);
+        this._set("resy", this._actor.height);
+        this._set("px", global.ui_scale || 1);
+        this._set("rain", c.rainNow);
+        this._set("speed", c.rainSpeed);
+        this._set("fog", c.fog);
+        this._set("flash", this._flash);
+        this._rectKey = null;
+        this._tick();
+    }
+
+    _tick() {
+        // wrap time so float precision in the shader stays fine
+        let t = ((GLib.get_monotonic_time() - this._t0) / 1e6 + this._tOffset) % 10000;
+        this._set("t", t);
+        // window rects a few times per second: the shader skips covered pixels
+        this._frame = (this._frame || 0) + 1;
+        if (this._frame % 8 === 1)
+            this._updateRects();
+    }
+
+    _updateRects() {
+        let ws = global.workspace_manager.get_active_workspace();
+        let rects = [];
+        for (let a of global.get_window_actors()) {
+            let w = a.meta_window;
+            if (!w || w.minimized || w.get_window_type() === Meta.WindowType.DESKTOP || !w.located_on_workspace(ws))
+                continue;
+            let r = w.get_frame_rect();
+            if (r.width > 0 && r.height > 0)
+                rects.push(r);
+        }
+        rects.sort((a, b) => b.width * b.height - a.width * a.height);
+        rects = rects.slice(0, 12);
+        let key = rects.map(r => r.x + "," + r.y + "," + r.width + "," + r.height).join(";");
+        if (key === this._rectKey)
+            return;
+        this._rectKey = key;
+        this._set("wn", rects.length);
+        rects.forEach((r, i) => {
+            this._set("w" + (4 * i), r.x);
+            this._set("w" + (4 * i + 1), r.y);
+            this._set("w" + (4 * i + 2), r.width);
+            this._set("w" + (4 * i + 3), r.height);
+        });
+    }
+
+    onFullscreenChanged() {
+        // a fullscreen game anywhere: stop animating (no redraws, no cost)
+        if (fullscreenBlocks(this._ctl.pauseMode))
+            this._stopTimer();
+        else if (!this._timer)
+            this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.round(1000 / Math.max(10, this._ctl.fps)), () => {
+                if (!this._fx)
+                    return GLib.SOURCE_REMOVE;
+                this._tick();
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _stopTimer() {
+        if (this._timer)
+            GLib.source_remove(this._timer);
+        this._timer = 0;
+    }
+
+    // lightning: brighten the scene in a double flicker
+    flash(strength) {
+        if (!this._fx || this._flashTimer)
+            return;
+        let peak = 0.15 + 0.35 * strength;
+        let steps = [peak, peak * 0.4, 0, 0, peak * 0.6, peak * 0.25, 0.1 * peak, 0];
+        let i = 0;
+        this._flashTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 45, () => {
+            if (!this._fx) {
+                this._flashTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            this._flash = steps[i++];
+            this._set("flash", this._flash);
+            if (i < steps.length)
+                return GLib.SOURCE_CONTINUE;
+            this._flashTimer = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Runs rainsound.py, feeds it a JSON config it polls, and turns its
+// "FLASH x" lines into lightning.
+class SoundEngine {
+    constructor(ctl) {
+        this._ctl = ctl;
+        this._proc = null;
+        this._cancel = null;
+        this._lastStart = -SOUND_RETRY_S;
+        let dir = GLib.build_filenamev([GLib.get_user_cache_dir(), "cinnamon-rain"]);
+        GLib.mkdir_with_parents(dir, 0o755);
+        this._cfgPath = GLib.build_filenamev([dir, "sound.json"]);
+    }
+
+    update() {
+        let c = this._ctl;
+        if (!c.settings)
+            return;
+        let layer = (on, vol) => ({ on: !!on, volume: vol });
+        let cfg = {
+            paused: !!c.soundMuteFullscreen && fullscreenBlocks("games"),
+            master: c.soundMaster,
+            intensity: c.rainNow,
+            rain: layer(c.soundRain, c.soundRainVolume),
+            patter: layer(c.soundPatter, c.soundPatterVolume),
+            drips: layer(c.soundDrips, c.soundDripsVolume),
+            wind: layer(c.soundWind, c.soundWindVolume),
+            thunder: { on: !!c.soundThunder, volume: c.soundThunderVolume, frequency: c.thunderFrequency },
+            thunder_now: Number(c.thunderNow) || 0,
+        };
+        try {
+            GLib.file_set_contents(this._cfgPath, JSON.stringify(cfg));  // atomic
+        } catch (e) {
+            global.logError(e);
+        }
+        // no sound (and no thunder) while the weather is dry
+        if (c.active && (c.effect === "rain" || c.effect === "physics") && c.soundOn && c.rainNow > 0.02)
+            this._start();
+        else
+            this.stop();
+    }
+
+    _start() {
+        let now = GLib.get_monotonic_time() / 1e6;
+        if (this._proc || now - this._lastStart < SOUND_RETRY_S)
+            return;
+        this._lastStart = now;
+        try {
+            this._proc = Gio.Subprocess.new(
+                ["python3", "-u", GLib.build_filenamev([extPath, "rainsound.py"]), this._cfgPath],
+                Gio.SubprocessFlags.STDOUT_PIPE);
+        } catch (e) {
+            global.logError(e);
+            return;
+        }
+        this._cancel = new Gio.Cancellable();
+        this._read(new Gio.DataInputStream({ base_stream: this._proc.get_stdout_pipe() }), this._proc, this._cancel);
+    }
+
+    _read(stream, proc, cancel) {
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, cancel, (s, res) => {
+            let line = null;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                return;  // cancelled
+            }
+            if (this._proc !== proc)
+                return;
+            if (line === null) {  // process ended on its own
+                this._proc = null;
+                return;
+            }
+            let m = line.match(/^FLASH\s+([0-9.]+)/);
+            if (m)
+                this._ctl.flash(parseFloat(m[1]));
+            this._read(stream, proc, cancel);
+        });
+    }
+
+    stop() {
+        if (this._cancel)
+            this._cancel.cancel();
+        this._cancel = null;
+        if (this._proc)
+            this._proc.force_exit();
+        this._proc = null;
+    }
+}

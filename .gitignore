@@ -1,0 +1,6 @@
+# built by cinnamon-rain/rainglass/build.sh
+cinnamon-rain/rainglass/rainglass
+# your own recordings stay local (see sounds/README.md)
+cinnamon-rain/sounds/*
+!cinnamon-rain/sounds/README.md
+__pycache__/

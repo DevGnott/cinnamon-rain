@@ -1,0 +1,51 @@
+.mrq-box {
+    background-color: rgba(14, 17, 23, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 10px 12px 12px 12px;
+    spacing: 8px;
+    width: 260px;
+    color: #dde3ea;
+}
+
+.mrq-header { spacing: 6px; }
+.mrq-title { font-size: 10pt; font-weight: bold; }
+.mrq-hint { font-size: 8pt; color: #e0a060; }
+
+.mrq-gear {
+    padding: 3px;
+    border-radius: 6px;
+    color: #aab4c0;
+}
+.mrq-gear:hover { background-color: rgba(255, 255, 255, 0.12); color: #ffffff; }
+
+.mrq-toggles { spacing: 6px; }
+
+.mrq-toggle {
+    padding: 6px 0;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #c8d0d8;
+}
+.mrq-toggle:hover { background-color: rgba(255, 255, 255, 0.13); }
+.mrq-toggle:checked { background-color: rgba(0, 190, 140, 0.32); color: #ffffff; }
+.mrq-toggle-inner { spacing: 2px; }
+.mrq-toggle-label { font-size: 8pt; }
+
+.mrq-slider-row { spacing: 6px; }
+.mrq-slider-label { font-size: 8.5pt; width: 64px; color: #b8c2cc; }
+.mrq-slider { min-width: 0; width: 100px; height: 16px; }
+.mrq-slider-value { font-size: 8pt; width: 32px; text-align: right; color: #8f9aa6; }
+
+.mrq-thunder {
+    padding: 6px;
+    border-radius: 8px;
+    background-color: rgba(255, 200, 60, 0.12);
+    color: #ffd76a;
+    font-size: 9pt;
+}
+.mrq-thunder:hover { background-color: rgba(255, 200, 60, 0.24); }
+
+.mrq-track { background-color: rgba(255, 255, 255, 0.12); border-radius: 2px; }
+.mrq-fill { background-color: rgba(0, 200, 150, 0.85); border-radius: 2px; }
+.mrq-knob { background-color: #e8f5f0; border-radius: 6px; }

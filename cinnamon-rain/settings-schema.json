@@ -1,0 +1,248 @@
+{
+  "header-allgemein": {
+    "type": "header",
+    "description": "Allgemein"
+  },
+  "active": {
+    "type": "switch",
+    "default": true,
+    "description": "Effekt an"
+  },
+  "effect": {
+    "type": "combobox",
+    "options": {
+      "Echte Tropfen-Physik": "physics",
+      "Leicht (einfacher Shader, nur Desktop)": "rain"
+    },
+    "default": "physics",
+    "description": "Darstellung"
+  },
+  "layer": {
+    "type": "combobox",
+    "options": {
+      "Nur auf dem Desktop": "desktop",
+      "Über allen Fenstern": "above"
+    },
+    "default": "desktop",
+    "description": "Ebene: nur Desktop oder auch über allen Fenstern"
+  },
+  "header-regen": {
+    "type": "header",
+    "description": "Regen auf Glas"
+  },
+  "rain-strength": {
+    "type": "scale",
+    "min": 0.05,
+    "max": 1.0,
+    "step": 0.05,
+    "default": 0.4,
+    "description": "Menge der Tropfen"
+  },
+  "rain-speed": {
+    "type": "scale",
+    "min": 0.3,
+    "max": 3.0,
+    "step": 0.1,
+    "default": 1.0,
+    "description": "Rutsch-Geschwindigkeit"
+  },
+  "roof-key": {
+    "type": "keybinding",
+    "default": "<Super>u",
+    "description": "Dach über dem aktiven Fenster an/aus (nur 'über allen Fenstern')"
+  },
+  "fog": {
+    "type": "scale",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 0.05,
+    "default": 0.5,
+    "description": "Beschlag (Unschaerfe der Scheibe)"
+  },
+  "fps": {
+    "type": "spinbutton",
+    "min": 10,
+    "max": 60,
+    "step": 5,
+    "units": "fps",
+    "default": 30,
+    "description": "Bildrate (weniger = weniger Last)"
+  },
+  "pause-mode": {
+    "type": "combobox",
+    "default": "games",
+    "description": "Anhalten bei Vollbild",
+    "options": {
+      "Nur bei Spielen": "games",
+      "Bei jedem Vollbild (auch Videos)": "any",
+      "Nie": "never"
+    }
+  },
+  "lightning": {
+    "type": "switch",
+    "default": true,
+    "description": "Blitz"
+  },
+  "header-wetter": {
+    "type": "header",
+    "description": "Wetter"
+  },
+  "weather": {
+    "type": "combobox",
+    "default": "on",
+    "description": "Regen",
+    "options": {
+      "An (regnet immer)": "on",
+      "Zufall (Regen, Menge, Beschlag und Wind ändern sich langsam)": "random",
+      "Aus (Scheibe trocknet)": "off"
+    }
+  },
+  "weather-dry": {
+    "type": "spinbutton",
+    "min": 1,
+    "max": 480,
+    "step": 5,
+    "units": "min",
+    "default": 30,
+    "description": "Zufall: trockene Phasen dauern im Schnitt",
+    "dependency": "weather=random"
+  },
+  "weather-wet": {
+    "type": "spinbutton",
+    "min": 1,
+    "max": 240,
+    "step": 5,
+    "units": "min",
+    "default": 15,
+    "description": "Zufall: Regen dauert im Schnitt",
+    "dependency": "weather=random"
+  },
+  "weather-random": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.6,
+    "description": "Zufall: wie stark Dauer, Menge, Beschlag und Wind schwanken",
+    "dependency": "weather=random"
+  },
+  "wind": {
+    "type": "scale",
+    "min": -1,
+    "max": 1,
+    "step": 0.05,
+    "default": 0,
+    "description": "Wind (Mitte = still, links/rechts = Richtung und Stärke)"
+  },
+  "wind-gusts": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.4,
+    "description": "Böen"
+  },
+  "header-sound": {
+    "type": "header",
+    "description": "Sound"
+  },
+  "sound-on": {
+    "type": "switch",
+    "default": false,
+    "description": "Sound an"
+  },
+  "sound-master": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.6,
+    "description": "Lautstaerke gesamt"
+  },
+  "sound-mute-fullscreen": {
+    "type": "switch",
+    "default": true,
+    "description": "Bei Spielen im Vollbild stumm"
+  },
+  "sound-rain": {
+    "type": "switch",
+    "default": true,
+    "description": "Regenrauschen"
+  },
+  "sound-rain-volume": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.8,
+    "description": "Regenrauschen Lautstaerke"
+  },
+  "sound-patter": {
+    "type": "switch",
+    "default": true,
+    "description": "Prasseln"
+  },
+  "sound-patter-volume": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.6,
+    "description": "Prasseln Lautstaerke"
+  },
+  "sound-drips": {
+    "type": "switch",
+    "default": true,
+    "description": "Einzelne Tropfen"
+  },
+  "sound-drips-volume": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.4,
+    "description": "Einzelne Tropfen Lautstaerke"
+  },
+  "sound-wind": {
+    "type": "switch",
+    "default": false,
+    "description": "Wind"
+  },
+  "sound-wind-volume": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.4,
+    "description": "Wind Lautstaerke"
+  },
+  "sound-thunder": {
+    "type": "switch",
+    "default": true,
+    "description": "Donner"
+  },
+  "sound-thunder-volume": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.8,
+    "description": "Donner Lautstaerke"
+  },
+  "thunder-frequency": {
+    "type": "scale",
+    "min": 0,
+    "max": 1,
+    "step": 0.05,
+    "default": 0.3,
+    "description": "Gewitter-Haeufigkeit"
+  },
+  "thunder-now": {
+    "type": "spinbutton",
+    "min": 0,
+    "max": 1000000,
+    "step": 1,
+    "default": 0,
+    "description": "Gewitter jetzt (intern)"
+  }
+}

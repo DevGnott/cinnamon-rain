@@ -1,0 +1,8 @@
+{
+  "uuid": "cinnamon-rain-quick",
+  "name": "Regen – Schnelleinstellungen",
+  "description": "Schnelleinstellungen für „Regen am Fenster“",
+  "max-instances": 1,
+  "prevent-decorations": true,
+  "url": "https://github.com/DevGnott/cinnamon-rain"
+}

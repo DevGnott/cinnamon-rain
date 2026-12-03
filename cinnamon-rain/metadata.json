@@ -1,0 +1,13 @@
+{
+  "uuid": "cinnamon-rain",
+  "name": "Regen am Fenster",
+  "description": "Regen auf der Scheibe: echte Tropfen, Wetter, Wind, Dächer über Fenstern",
+  "cinnamon-version": [
+    "6.0",
+    "6.2",
+    "6.4",
+    "6.6"
+  ],
+  "max-instances": 1,
+  "url": "https://github.com/DevGnott/cinnamon-rain"
+}

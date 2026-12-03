@@ -1,0 +1,73 @@
+# cinnamon-rain
+
+Rain on your window, for the Cinnamon desktop (Linux Mint). An extension plus
+a small quick-settings desklet.
+
+- **Rain on glass:** drops land, grow, merge, hang, slide in fits and starts,
+  break apart and wipe a clear path through the fogged pane. You look out
+  from the inside, so the drops refract the wallpaper behind them.
+- **Desktop only or over all windows:** in the second mode the drops also lie
+  over your windows.
+- **Roofs:** press `Super+U` to put a slim roof over the focused window (it
+  happens on its own for fullscreen windows). Rain collects on it, runs off
+  both ends, down the window's sides and falls from its bottom corners. The
+  window itself stays dry.
+- **Weather:** rain always, never, or at random: dry and rainy spells come and
+  go, and amount, fog and wind drift slowly while it rains.
+- **Wind** from either side, with gusts: slants the falling rain and pushes
+  sliding drops sideways.
+- **Thunder and lightning,** and rain sound from your own recordings.
+
+The settings and the desklet are in German.
+
+## Requirements
+
+- Cinnamon 6.x on X11
+- To build the renderer: `gcc`, `pkg-config`, `libgtk-3-dev`, `libepoxy-dev`
+- For sound (optional): `python3`, `python3-numpy`, `ffmpeg`, PipeWire (`pw-play`)
+
+## Install
+
+```bash
+sudo apt install gcc pkg-config libgtk-3-dev libepoxy-dev
+git clone https://github.com/DevGnott/cinnamon-rain.git
+cd cinnamon-rain
+sh cinnamon-rain/rainglass/build.sh
+ln -s "$PWD/cinnamon-rain" ~/.local/share/cinnamon/extensions/
+ln -s "$PWD/cinnamon-rain-quick" ~/.local/share/cinnamon/desklets/
+```
+
+Then enable **Regen am Fenster** under *System Settings → Extensions* and add
+**Regen – Schnelleinstellungen** under *System Settings → Desklets*.
+
+## Usage
+
+The desklet switches the effect on and off, toggles sound, "over all
+windows" and the weather mode, and has sliders for amount, fog,
+volume and wind (middle = calm). The gear opens all settings.
+
+`Super+U` toggles a roof over the focused window (only in "over all windows"
+mode; the key can be changed in the settings).
+
+For sound, put recordings into `cinnamon-rain/sounds/`; see the
+[README there](cinnamon-rain/sounds/README.md).
+
+## How it works
+
+- `cinnamon-rain/extension.js` is the controller: settings, weather, the
+  roof hotkey, and it starts the renderer and the sound player.
+- `rainglass/rainglass.c` is the renderer (GTK3 + OpenGL 3.3). The drop
+  simulation runs on the CPU; drops are summed into a height map on the GPU,
+  and a final pass refracts the blurred wallpaper through it. It draws into a
+  desktop-level window below the desktop icons, and with `--above` into a
+  second, click-through window over all windows. The extension controls it
+  over stdin (`CFG`, `PAUSE`, `FLASH`, `WINS`, `ROOFS`).
+- `rainsound.py` mixes the recordings and streams them to `pw-play`.
+- The effect pauses while a game runs fullscreen.
+
+Typical cost on an RTX 3080 with three 4K screens: about 50 W extra GPU power
+and 2 % CPU. Lower the frame rate in the settings to save more.
+
+## License
+
+MIT
