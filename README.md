@@ -29,7 +29,7 @@ a small quick-settings desklet.
   clouds and now and then a visible bolt. Thunder follows each flash.
 - **Wind** from either side, with gusts: slants the falling rain and pushes
   sliding drops sideways.
-- **Rain sound** from your own recordings.
+- **Rain sound** computed live from the weather: single drops in light rain, a dull rush in a downpour. Your own recordings can replace it.
 
 The settings and the desklet are in German.
 
@@ -65,7 +65,8 @@ volume and wind (middle = calm). The gear opens all settings.
 `Super+U` toggles a roof over the focused window (only in "over all windows"
 mode; the key can be changed in the settings).
 
-For sound, put recordings into `cinnamon-rain/sounds/`; see the
+Rain and patter sound are computed live, no files needed. To use recordings
+instead, or for wind and thunder, put them into `cinnamon-rain/sounds/`; see the
 [README there](cinnamon-rain/sounds/README.md).
 
 ## How it works
@@ -78,7 +79,7 @@ For sound, put recordings into `cinnamon-rain/sounds/`; see the
   desktop-level window below the desktop icons, and with `--above` into a
   second, click-through window over all windows. The extension controls it
   over stdin (`CFG`, `PAUSE`, `FLASH`, `WINS`, `ROOFS`).
-- `rainsound.py` mixes the recordings and streams them to `pw-play`.
+- `rainsound.py` computes the rain sound (or mixes recordings) and streams it to `pw-play`.
 - The effect pauses while a game runs fullscreen.
 
 Typical cost on an RTX 3080 with three 4K screens at the default 20 fps, over

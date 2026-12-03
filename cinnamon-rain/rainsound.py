@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Rain ambience player for the cinnamon-rain extension.
 
-Plays real recordings from the sounds/ folder next to this script:
+Rain and patter are computed live from noise when there is no recording for
+them (RainSynth); recordings in the sounds/ folder next to this script win:
   rain*    steady rain        (loop)
   window*  rain on the window (loop)       -> "patter" in the config
   drip*    drips              (loop)
@@ -86,6 +87,110 @@ def load_config(path, old):
     return cfg
 
 
+def shape(x, lo=None, hi=None, order=2, tilt=0.0):
+    """FFT filter (circular, so a filtered loop stays seamless): high-pass lo,
+    low-pass hi, tilt in dB per octave."""
+    n = x.shape[0]
+    f = np.fft.rfftfreq(n, 1 / SR)
+    f[0] = 1e-3
+    g = np.ones_like(f)
+    if lo:
+        g *= 1 / np.sqrt(1 + (lo / f) ** (2 * order))
+    if hi:
+        g *= 1 / np.sqrt(1 + (f / hi) ** (2 * order))
+    if tilt:
+        g *= (f / 1000.0) ** (tilt / 6.02)
+        g[f < 20] = 0
+    if x.ndim == 2:
+        g = g[:, None]
+    return np.fft.irfft(np.fft.rfft(x, axis=0) * g, n=n, axis=0)
+
+
+class RainSynth:
+    """Rain on the window, computed live from the rain amount (0..1). Recipe the
+    user approved by ear (2026-12-03):
+      drops   short noise bursts, no tone; rate 4 -> 2500/s and size grow with
+              the amount, a small drop is high, a big one low; loudness comes
+              only from how many and how big
+      > 0.5   the patter's tempo is capped (flat from 0.75, past ~200 clicks/s
+              it sounds like a Geiger counter); more rain goes into a duller
+              wash, a water film dampens the hits, a low roar and runoff join
+    patter() = drops on glass and sill, wash() = everything that rushes."""
+    LOOP = 20 * SR
+    GAIN = 3.0          # default sliders (0.5 x 0.6) ~ the level of the approved samples
+
+    def __init__(self):
+        self.rng = rng = np.random.default_rng()
+        self.pane = self._kernels(7000, 1200)
+        self.sill = self._kernels(1200, 250)
+        self.acc = np.zeros((BLOCK + max(len(k) for k in self.sill[1]) + 16, 2))
+        n = self.LOOP
+
+        def noise(lo, hi, tilt):
+            return shape(rng.standard_normal((n, 2)), lo, hi, tilt=tilt)
+
+        def env(lo, hi):
+            e = shape(rng.standard_normal(n), lo, hi)
+            return e / (e.std() + 1e-9)
+        # same raw (unnormalized) levels as the approved prototype
+        wash = noise(250, 3000, -3) * np.clip(1 + 0.15 * env(15, 80), 0.3, 2)[:, None]
+        roar = noise(50, 800, -4) * np.clip(1 + 0.3 * env(0.05, 0.4), 0.4, 1.6)[:, None]
+        wob = env(3, 14) ** 2
+        run = noise(250, 1100, 0) * (wob / wob.mean())[:, None]
+        self.washL = shape(0.2 * wash, 50, 6500).astype(np.float32)
+        self.lowL = shape(0.25 * roar + 0.06 * run, 50, 6500).astype(np.float32)
+        self.pos = 0
+        self.amt = None
+
+    def _kernels(self, f_hi, f_lo, nb=12):
+        """Per pitch bucket a burst and its water-film (1.8 kHz lowpass) twin."""
+        centers = f_lo * (f_hi / f_lo) ** (np.arange(nb) / (nb - 1))
+        ks, lps = [], []
+        for f in centers:
+            dec = 3.0 / f                                   # ~3 cycles: a click with colour
+            L = int(dec * 6 * SR) + 8
+            k = np.zeros(2 * L)
+            k[:L] = self.rng.standard_normal(L) * np.exp(-np.arange(L) / SR / dec)
+            k = shape(shape(k, f / 2, f * 2), 50, 6500)
+            k /= np.sqrt((k ** 2).sum()) + 1e-9
+            ks.append(k)
+            lps.append(shape(k, None, 1800))
+        return centers, ks, lps
+
+    def _hits(self, bank, rate, size0, gain, a, film):
+        centers, ks, lps = bank
+        rng = self.rng
+        for _ in range(rng.poisson(rate * BLOCK / SR)):
+            size = min(3.0, max(0.05, rng.lognormal(np.log(size0 + (1 - size0) * a), 0.45)))
+            fc = centers[-1] / (1 + 2.5 * size)            # small drop = high, big = low
+            b = int(np.abs(np.log(centers) - np.log(fc)).argmin())
+            k = ks[b] * (1 - film) + lps[b] * film
+            pan = rng.uniform(0.1, 0.9)
+            i = rng.integers(0, BLOCK)
+            amp = gain * size
+            self.acc[i:i + len(k), 0] += k * amp * np.sqrt(1 - pan)
+            self.acc[i:i + len(k), 1] += k * amp * np.sqrt(pan)
+
+    def block(self, amt):
+        """-> (patter, wash) for the next BLOCK samples."""
+        amt = min(1.0, max(0.0, amt))
+        self.amt = amt if self.amt is None else self.amt + (amt - self.amt) * (1 - np.exp(-BLOCK / SR / 2.0))
+        a = self.amt
+        u = min(1.0, max(0.0, (a - 0.5) / 0.25))
+        ha = min(a, 0.5) + 0.1 * u * u * (3 - 2 * u)       # tempo cap
+        pour = min(1.0, max(0.0, (a - 0.5) / 0.5))
+        up = min(1.0, max(0.0, (a - 0.4) / 0.6)) ** 2
+        self._hits(self.pane, 4 * (2500 / 4) ** ha, 0.2, 0.3, ha, 0.7 * pour)
+        self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, 0.7 * pour)
+        patter = self.acc[:BLOCK].astype(np.float32)
+        self.acc = np.roll(self.acc, -BLOCK, axis=0)
+        self.acc[-BLOCK:] = 0
+        idx = (self.pos + np.arange(BLOCK)) % self.LOOP
+        self.pos = (self.pos + BLOCK) % self.LOOP
+        wash = self.washL[idx] * (pour * pour) + self.lowL[idx] * up
+        return patter * self.GAIN, wash * self.GAIN
+
+
 class Player:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -95,8 +200,11 @@ class Player:
             a = decode(random.choice(fs)) if fs else None
             if a is not None:
                 self.loops[layer] = [make_loop(a), random.randrange(len(a) // 2)]
+        # no recording for rain or patter: compute them live
+        self.synth = RainSynth() if not ("rain" in self.loops and "patter" in self.loops) else None
         self.claps = [c for c in (decode(f) for f in files("thunder")) if c is not None]
-        log("loaded loops:", ", ".join(self.loops) or "none", "| thunder claps:", len(self.claps))
+        log("loaded loops:", ", ".join(self.loops) or "none", "| synth:", "yes" if self.synth else "no",
+            "| thunder claps:", len(self.claps))
         self.gain = {k: 0.0 for k in list(LOOPS) + ["fade"]}
         self.t = 0.0
         self.next_strike = None
@@ -153,6 +261,16 @@ class Player:
             ramp = np.linspace(g0, self.gain[layer], BLOCK, dtype=np.float32)[:, None]
             out += buf[idx] * ramp
             st[1] = (pos + BLOCK) % len(buf)
+        if self.synth:
+            # intensity is the extension's rain (1 = 100 %, a storm ~1.5): 100 % = "heavy"
+            patter, wash = self.synth.block(0.75 * float(c["intensity"]))
+            for layer, sig in (("patter", patter), ("rain", wash)):
+                if layer in self.loops:
+                    continue
+                L = c[layer]
+                g0 = self.gain[layer]
+                self.gain[layer] = g0 + ((float(L["volume"]) if L["on"] else 0.0) - g0) * k
+                out += sig * np.linspace(g0, self.gain[layer], BLOCK, dtype=np.float32)[:, None]
 
         self._schedule(c, paused)
         if self.pending and self.t >= self.pending[0]:
