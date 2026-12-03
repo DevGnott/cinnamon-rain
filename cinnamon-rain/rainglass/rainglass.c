@@ -88,6 +88,7 @@ static struct {
 
     // settings
     float rain, speed, fog, px; int fps;
+    float fogShown;              // fog glides to a new value instead of jumping
     gboolean paused;
     float flash, flashT;
 
@@ -295,7 +296,14 @@ static const char *FS_FINAL =
     "  return mix(c, cc, a);\n"
     "}\n"
     "vec3 scene(vec2 p, float lod){\n"
-    "  vec3 c = textureLod(wall, wallUV(p), lod).rgb;\n"
+    // fogged: a soft 5-tap blur one mip level finer, so the blur grows smoothly
+    // instead of in visible steps from one mip level to the next
+    "  vec3 c;\n"
+    "  if (lod < 0.6) c = textureLod(wall, wallUV(p), lod).rgb;\n"
+    "  else { float l = lod - 1.0, r = 0.75 * exp2(lod) * res.y / wsize.y;\n"
+    "    c = 0.36 * textureLod(wall, wallUV(p), l).rgb\n"
+    "      + 0.16 * (textureLod(wall, wallUV(p + vec2(r, 0.3 * r)), l).rgb + textureLod(wall, wallUV(p - vec2(r, 0.3 * r)), l).rgb\n"
+    "              + textureLod(wall, wallUV(p + vec2(-0.3 * r, r)), l).rgb + textureLod(wall, wallUV(p + vec2(0.3 * r, -r)), l).rgb); }\n"
     // rain = amount curve (0..3): more, denser streaks, a far layer in heavy rain
     "  float dn = min(rain * 0.45, 0.85);\n"
     "  float st = streak(p, 0.6, 1.0, dn) * 0.35 + streak(p, 1.25, 2.0, dn) * 0.6 + streak(p, 0.4, 3.0, clamp((rain - 0.8) * 0.4, 0.0, 0.8)) * 0.25;\n"
@@ -980,7 +988,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform2f(glGetUniformLocation(p, "wsize"), MAX(v->wallW, 1), MAX(v->wallH, 1));
         glUniform4fv(glGetUniformLocation(p, "mon"), 4, S.mon);
         glUniform1i(glGetUniformLocation(p, "nmon"), S.nmon);
-        glUniform1f(glGetUniformLocation(p, "fog"), S.fog);
+        glUniform1f(glGetUniformLocation(p, "fog"), S.fogShown);
         glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.t, 10000.0));
         glUniform1f(glGetUniformLocation(p, "rain"), S.rain + 2.0f * S.rain * S.rain);
         glUniform1f(glGetUniformLocation(p, "slant"), -S.windEff * 0.6f);
@@ -1115,6 +1123,7 @@ static gboolean tick(gpointer d) {
         S.windEff = S.wind * (1.0f + S.gust * 0.7f * g);
         update_roofs(dt);
         update_clouds(dt);
+        S.fogShown += (S.fog - S.fogShown) * MIN(1.0f, dt * 1.2f);
         simulate(dt);
         S.simFrame++;
     }
@@ -1181,6 +1190,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.rain = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 2.0f);
         S.speed = MAX((float)g_ascii_strtod(tok[2], NULL), 0.05f);
         S.fog = CLAMP((float)g_ascii_strtod(tok[3], NULL), 0.0f, 1.0f);
+        if (S.fogShown < 0.0f) S.fogShown = S.fog;
         int f = atoi(tok[4]);
         S.px = MAX((float)g_ascii_strtod(tok[5], NULL), 1.0f);
         if (tok[6]) S.wind = CLAMP((float)g_ascii_strtod(tok[6], NULL), -1.0f, 1.0f);
@@ -1285,6 +1295,7 @@ int main(int argc, char **argv) {
     setlocale(LC_NUMERIC, "C");
     srand((unsigned)g_get_monotonic_time());
     S.cdir = 1; S.cLead = S.cTrail = -1e6f; S.bolt[2] = 99.0f;
+    S.fogShown = -1.0f;
     S.rain = 0.6f; S.speed = 1.0f; S.fog = 0.5f; S.fps = 30; S.px = 2.0f;
     gboolean above = argc > 1 && !strcmp(argv[1], "--above");
 
