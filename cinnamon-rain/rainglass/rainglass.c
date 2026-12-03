@@ -1356,7 +1356,7 @@ static void update_clouds(float dt) {
 
 // ------------------------------------------------------------- ambilight --
 // Windows showing video light up the wall around them like an Ambilight TV.
-// Every big window is grabbed from the screen ~6x/s as a tiny thumbnail
+// Every big window is grabbed from the screen as a tiny thumbnail
 // (XRender scales it down in the X server). Cells that keep changing are
 // the video; their bounding box is the picture, and the colours along its
 // edges light the wallpaper around the window. Paused video glows on for
@@ -1418,19 +1418,23 @@ static void ambi_avg(const unsigned char *rgb, int x0, int x1, int y0, int y1, f
 }
 
 static void update_ambi(float dt) {
-    int grab = S.ambiOn && S.t - ambLast > 0.16;
-    if (grab) ambLast = S.t;
+    // video detection runs ~6x/s (its thresholds are tuned to that); the
+    // colours of a glowing window are grabbed every frame so the light keeps
+    // up with the picture
+    int detect = S.ambiOn && S.t - ambLast > 0.16;
+    if (detect) ambLast = S.t;
+    float follow = 1.0f - expf(-dt / 0.1f);
     for (int i = 0; i < S.nwins; i++) {
         Ambi *a = &amb[i];
         float *wr = &S.wins[i * 4];
         unsigned char cur[TW * TH * 3];
         if (!S.ambiOn) a->live = 0.0f;
-        else if (grab && wr[2] >= 320.0f && wr[3] >= 200.0f) {
+        else if ((detect || a->live > 0.0f) && wr[2] >= 320.0f && wr[3] >= 200.0f) {
             GdkDisplay *gd = gdk_display_get_default();
             gdk_x11_display_error_trap_push(gd);
             int ok = ambi_grab(wr[0], wr[1], wr[2], wr[3], cur);
             if (gdk_x11_display_error_trap_pop(gd)) ok = 0;
-            if (ok) {
+            if (ok && detect) {
                 int cnt = 0, x0 = TW, y0 = TH, x1 = -1, y1 = -1;
                 for (int c = 0; c < TW * TH; c++) {
                     int d = abs(cur[c * 3] - a->prev[c * 3]) + abs(cur[c * 3 + 1] - a->prev[c * 3 + 1]) + abs(cur[c * 3 + 2] - a->prev[c * 3 + 2]);
@@ -1449,22 +1453,22 @@ static void update_ambi(float dt) {
                     a->by0 += (y0 - a->by0) * k; a->by1 += (y1 + 1 - a->by1) * k;
                 }
                 a->live = video ? MIN(1.0f, a->live + 0.16f / 3.0f) : MAX(0.0f, a->live - 0.16f / 20.0f);
-                if (a->live > 0.0f) {
-                    int X0 = (int)(a->bx0 + 0.5f), X1 = (int)(a->bx1 + 0.5f), Y0 = (int)(a->by0 + 0.5f), Y1 = (int)(a->by1 + 0.5f);
-                    float nc[3];
-                    for (int k = 0; k < 8; k++) {
-                        int cx0 = X0 + (X1 - X0) * k / 8, cx1 = MAX(cx0 + 1, X0 + (X1 - X0) * (k + 1) / 8);
-                        int cy0 = Y0 + (Y1 - Y0) * k / 8, cy1 = MAX(cy0 + 1, Y0 + (Y1 - Y0) * (k + 1) / 8);
-                        float *dst[4] = { a->col[k], a->col[8 + k], a->col[16 + k], a->col[24 + k] };
-                        int box[4][4] = { { cx0, cx1, Y0, Y0 + 2 }, { cx0, cx1, Y1 - 2, Y1 }, { X0, X0 + 2, cy0, cy1 }, { X1 - 2, X1, cy0, cy1 } };
-                        for (int sd = 0; sd < 4; sd++) {
-                            ambi_avg(cur, box[sd][0], box[sd][1], box[sd][2], box[sd][3], nc);
-                            for (int c = 0; c < 3; c++) dst[sd][c] += (nc[c] - dst[sd][c]) * 0.35f;
-                        }
+            }
+            if (ok && a->live > 0.0f) {
+                int X0 = (int)(a->bx0 + 0.5f), X1 = (int)(a->bx1 + 0.5f), Y0 = (int)(a->by0 + 0.5f), Y1 = (int)(a->by1 + 0.5f);
+                float nc[3];
+                for (int k = 0; k < 8; k++) {
+                    int cx0 = X0 + (X1 - X0) * k / 8, cx1 = MAX(cx0 + 1, X0 + (X1 - X0) * (k + 1) / 8);
+                    int cy0 = Y0 + (Y1 - Y0) * k / 8, cy1 = MAX(cy0 + 1, Y0 + (Y1 - Y0) * (k + 1) / 8);
+                    float *dst[4] = { a->col[k], a->col[8 + k], a->col[16 + k], a->col[24 + k] };
+                    int box[4][4] = { { cx0, cx1, Y0, Y0 + 2 }, { cx0, cx1, Y1 - 2, Y1 }, { X0, X0 + 2, cy0, cy1 }, { X1 - 2, X1, cy0, cy1 } };
+                    for (int sd = 0; sd < 4; sd++) {
+                        ambi_avg(cur, box[sd][0], box[sd][1], box[sd][2], box[sd][3], nc);
+                        for (int c = 0; c < 3; c++) dst[sd][c] += (nc[c] - dst[sd][c]) * follow;
                     }
-                    ambi_avg(cur, X0, X1, Y0, Y1, nc);
-                    for (int c = 0; c < 3; c++) a->avg[c] += (nc[c] - a->avg[c]) * 0.35f;
                 }
+                ambi_avg(cur, X0, X1, Y0, Y1, nc);
+                for (int c = 0; c < 3; c++) a->avg[c] += (nc[c] - a->avg[c]) * follow;
             }
         }
         a->shown += (a->live - a->shown) * MIN(1.0f, dt * 2.0f);
@@ -1529,6 +1533,7 @@ static gboolean tick(gpointer d) {
     }
     S.idleT = busy ? 0.0f : S.idleT + dt;
     int want = S.idleT > 2.0f ? 4 : S.fps;
+    if (S.ambN > 0) want = MAX(want, 40);   // glowing video: the wall at 40 fps (the overlay stays at 20)
     if (want != S.curFps) { S.curFps = want; restart_timer(); }
     S.frameNo++;
     int ovDiv = S.curFps > 20 ? 2 : 1;
