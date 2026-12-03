@@ -49,3 +49,34 @@
 .mrq-track { background-color: rgba(255, 255, 255, 0.12); border-radius: 2px; }
 .mrq-fill { background-color: rgba(0, 200, 150, 0.85); border-radius: 2px; }
 .mrq-knob { background-color: #e8f5f0; border-radius: 6px; }
+
+/* weather page */
+.mrq-page { spacing: 8px; }
+.mrq-now { spacing: 10px; }
+.mrq-now-icon { color: #e6eef6; }
+.mrq-cond { font-size: 14pt; font-weight: bold; color: #f2f6fa; }
+.mrq-sub { font-size: 8.5pt; color: #9aa6b2; }
+.mrq-stats {
+    spacing: 6px;
+    padding: 6px 4px;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.05);
+}
+.mrq-stat { spacing: 1px; }
+.mrq-stat-label { font-size: 7.5pt; color: #8f9aa6; text-align: center; }
+.mrq-stat-value { font-size: 10.5pt; font-weight: bold; color: #e6eef6; text-align: center; }
+.mrq-stat-extra { font-size: 7.5pt; color: #8f9aa6; text-align: center; }
+.mrq-fc-title { font-size: 8pt; color: #8f9aa6; }
+.mrq-fc { spacing: 4px; }
+.mrq-fc-col { spacing: 3px; }
+.mrq-fc-time { font-size: 7.5pt; color: #8f9aa6; text-align: center; }
+.mrq-fc-icon { color: #c8d4de; }
+.mrq-fc-val { font-size: 8pt; color: #c8d4de; text-align: center; }
+.mrq-open {
+    padding: 6px;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #c8d0d8;
+    font-size: 9pt;
+}
+.mrq-open:hover { background-color: rgba(255, 255, 255, 0.13); color: #ffffff; }

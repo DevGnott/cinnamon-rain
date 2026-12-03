@@ -10,6 +10,7 @@ const Main = imports.ui.main;
 const Clutter = imports.gi.Clutter;
 
 const EXT = "cinnamon-rain";
+const STATUS = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
 const PATH = GLib.get_user_config_dir() + "/cinnamon/spices/" + EXT + "/" + EXT + ".json";
 
 class QuickDesklet extends Desklet.Desklet {
@@ -20,14 +21,67 @@ class QuickDesklet extends Desklet.Desklet {
 
         this._box = new St.BoxLayout({ vertical: true, style_class: "mrq-box" });
 
+        // ---- page 1: the weather right now, and what is coming
+        this._now = new St.BoxLayout({ vertical: true, style_class: "mrq-page" });
+        let top = new St.BoxLayout({ style_class: "mrq-now" });
+        this._nowIcon = new St.Icon({ icon_name: "weather-showers-symbolic", icon_size: 44, style_class: "mrq-now-icon" });
+        top.add_child(this._nowIcon);
+        let tbox = new St.BoxLayout({ vertical: true, x_expand: true, y_align: Clutter.ActorAlign.CENTER });
+        this._cond = new St.Label({ text: "…", style_class: "mrq-cond" });
+        this._sub = new St.Label({ text: "", style_class: "mrq-sub" });
+        tbox.add_child(this._cond);
+        tbox.add_child(this._sub);
+        top.add_child(tbox);
+        this._now.add_child(top);
+
+        let stats = new St.BoxLayout({ style_class: "mrq-stats" });
+        let stat = (label) => {
+            let b = new St.BoxLayout({ vertical: true, style_class: "mrq-stat", x_expand: true });
+            b.add_child(new St.Label({ text: label, style_class: "mrq-stat-label" }));
+            let v = new St.Label({ text: "–", style_class: "mrq-stat-value" });
+            let x = new St.Label({ text: "", style_class: "mrq-stat-extra" });
+            b.add_child(v);
+            b.add_child(x);
+            stats.add_child(b);
+            return { v, x };
+        };
+        this._stRain = stat("Regen");
+        this._stWind = stat("Wind");
+        this._stFog = stat("Beschlag");
+        this._now.add_child(stats);
+
+        this._now.add_child(new St.Label({ text: "Prognose", style_class: "mrq-fc-title" }));
+        let fc = new St.BoxLayout({ style_class: "mrq-fc" });
+        this._fc = [];
+        for (let i = 0; i < 5; i++) {
+            let col = new St.BoxLayout({ vertical: true, style_class: "mrq-fc-col", x_expand: true });
+            let t = new St.Label({ text: "", style_class: "mrq-fc-time" });
+            let ic = new St.Icon({ icon_name: "weather-few-clouds-symbolic", icon_size: 18, style_class: "mrq-fc-icon" });
+            let v = new St.Label({ text: "", style_class: "mrq-fc-val" });
+            col.add_child(t); col.add_child(ic); col.add_child(v);
+            fc.add_child(col);
+            this._fc.push({ t, ic, v });
+        }
+        this._now.add_child(fc);
+
+        let open = new St.Button({ style_class: "mrq-open", x_expand: true,
+            child: new St.Label({ text: "Wetter einstellen  ›" }) });
+        open.connect("clicked", () => this._show(true));
+        this._now.add_child(open);
+
+        // ---- page 2: weather settings
+        this._set = new St.BoxLayout({ vertical: true, style_class: "mrq-page" });
         let header = new St.BoxLayout({ style_class: "mrq-header" });
-        header.add_child(new St.Label({ text: "Wetter", style_class: "mrq-title", x_expand: true }));
+        let back = new St.Button({ style_class: "mrq-gear", child: new St.Icon({ icon_name: "go-previous-symbolic", icon_size: 14 }) });
+        back.connect("clicked", () => this._show(false));
+        header.add_child(back);
+        header.add_child(new St.Label({ text: "Wetter einstellen", style_class: "mrq-title", x_expand: true, y_align: Clutter.ActorAlign.CENTER }));
         this._hint = new St.Label({ text: "", style_class: "mrq-hint" });
         header.add_child(this._hint);
         let gear = new St.Button({ style_class: "mrq-gear", child: new St.Icon({ icon_name: "emblem-system-symbolic", icon_size: 14 }) });
         gear.connect("clicked", () => Util.spawnCommandLine("xlet-settings extension " + EXT));
         header.add_child(gear);
-        this._box.add_child(header);
+        this._set.add_child(header);
 
         let row = new St.BoxLayout({ style_class: "mrq-toggles" });
         this._on = this._toggle(row, "media-playback-start-symbolic", "An", () => this._write("active", !this._v("active")));
@@ -38,7 +92,7 @@ class QuickDesklet extends Desklet.Desklet {
             let next = { on: "random", random: "off", off: "on" };
             this._write("weather", next[this._v("weather")] || "on");
         });
-        this._box.add_child(row);
+        this._set.add_child(row);
 
         this._strength = this._slider("Menge", () => "rain-strength");
         this._fog = this._slider("Beschlag", () => "fog");
@@ -54,7 +108,18 @@ class QuickDesklet extends Desklet.Desklet {
 
         this._thunder = new St.Button({ style_class: "mrq-thunder", label: "⚡  Gewitter jetzt", x_expand: true });
         this._thunder.connect("clicked", () => this._write("thunder-now", (this._v("thunder-now") || 0) + 1));
-        this._box.add_child(this._thunder);
+        this._set.add_child(this._thunder);
+
+        this._box.add_child(this._now);
+        this._box.add_child(this._set);
+        this._show(false);
+
+        // live weather from the extension, every 2 s
+        this._status();
+        this._statusId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            this._status();
+            return GLib.SOURCE_CONTINUE;
+        });
 
         this.setContent(this._box);
 
@@ -65,6 +130,71 @@ class QuickDesklet extends Desklet.Desklet {
         } catch (e) {
             global.logError(e);
         }
+    }
+
+    _show(settings) {
+        this._now.visible = !settings;
+        this._set.visible = settings;
+    }
+
+    // ---- weather page
+    _status() {
+        let st = null;
+        try {
+            let [ok, bytes] = GLib.file_get_contents(STATUS);
+            if (ok) st = JSON.parse(new TextDecoder().decode(bytes));
+        } catch (e) {}
+        if (!st || !st.active) {
+            this._nowIcon.icon_name = "weather-clear-night-symbolic";
+            this._cond.text = "Wetter aus";
+            this._sub.text = st ? "Effekt ist ausgeschaltet" : "Erweiterung läuft nicht";
+            for (let s of [this._stRain, this._stWind, this._stFog]) { s.v.text = "–"; s.x.text = ""; }
+            for (let f of this._fc) { f.t.text = ""; f.v.text = ""; f.ic.icon_name = "weather-clear-night-symbolic"; }
+            return;
+        }
+        let soon = st.forecast && st.forecast[0] ? st.forecast[0].rain : 0;
+        let [icon, text] = this._condition(st.rain, st.wind, st.thunder, st.fog, soon);
+        this._nowIcon.icon_name = icon;
+        this._cond.text = text;
+        let mins = m => m < 1.5 ? "gleich" : "in ca. " + Math.round(m) + " min";
+        if (st.mode === "random")
+            this._sub.text = st.raining ? "Regen hört " + mins(st.phaseLeft / 60) + " auf" : "Nächster Regen " + mins(st.phaseLeft / 60);
+        else
+            this._sub.text = st.mode === "off" ? "Regen ausgeschaltet" : "Dauerregen";
+
+        this._stRain.v.text = Math.round(st.rain * 100) + " %";
+        this._stRain.x.text = st.rain < 0.02 ? "trocken" : st.rain < 0.45 ? "leicht" : st.rain < 0.75 ? "mittel" : "stark";
+        this._stWind.v.text = this._windText(st.wind);
+        this._stWind.x.text = Math.abs(st.wind) < 0.03 ? "windstill" : "Böen bis " + Math.round(Math.abs(st.wind) * 70 * (1 + 0.7 * st.gusts)) + " km/h";
+        this._stFog.v.text = Math.round(st.fog * 100) + " %";
+        this._stFog.x.text = st.fog < 0.3 ? "klar" : st.fog < 0.7 ? "beschlagen" : "dicht";
+
+        st.forecast.forEach((f, i) => {
+            let c = this._fc[i];
+            if (!c) return;
+            c.t.text = "+" + f.min + " min";
+            c.ic.icon_name = this._condition(f.rain, f.wind, st.thunder, st.fog, f.rain)[0];
+            c.v.text = f.rain < 0.02 ? "–" : Math.round(f.rain * 100) + " %";
+        });
+    }
+
+    _windText(w) {
+        let kmh = Math.round(Math.abs(w) * 70);
+        if (kmh < 2) return "0 km/h";
+        return (w > 0 ? "→ " : "← ") + kmh + " km/h";
+    }
+
+    _condition(rain, wind, thunder, fog, soon) {
+        if (rain < 0.02)
+            return soon > 0.05 ? ["weather-overcast-symbolic", "Regen zieht auf"]
+                : fog > 0.6 ? ["weather-overcast-symbolic", "Bewölkt"] : ["weather-few-clouds-symbolic", "Trocken"];
+        if (thunder > 0.4 && rain > 0.5) return ["weather-storm-symbolic", "Gewitter"];
+        if (Math.abs(wind) > 0.6 && rain > 0.45) return ["weather-storm-symbolic", "Regensturm"];
+        if (rain < 0.2) return ["weather-showers-scattered-symbolic", "Nieselregen"];
+        if (rain < 0.45) return ["weather-showers-scattered-symbolic", "Leichter Regen"];
+        if (rain < 0.7) return ["weather-showers-symbolic", "Regen"];
+        if (rain < 0.88) return ["weather-showers-symbolic", "Starker Regen"];
+        return ["weather-storm-symbolic", "Unwetter"];
     }
 
     _toggle(row, icon, text, onClick) {
@@ -94,7 +224,7 @@ class QuickDesklet extends Desklet.Desklet {
         }, s, !!opt.centered);
         row.add_child(s.sl.actor);
         row.add_child(pct);
-        this._box.add_child(row);
+        this._set.add_child(row);
         return s;
     }
 
@@ -239,6 +369,9 @@ class QuickDesklet extends Desklet.Desklet {
     }
 
     on_desklet_removed() {
+        if (this._statusId)
+            GLib.source_remove(this._statusId);
+        this._statusId = 0;
         if (this._monitor)
             this._monitor.cancel();
         for (let k in this._timers)

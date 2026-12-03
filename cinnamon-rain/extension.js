@@ -10,6 +10,7 @@ const Settings = imports.ui.settings;
 
 const UUID = "cinnamon-rain";
 const SOUND_RETRY_S = 10;
+const STATUS_PATH = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
 
 var ctl = null;   // var: reachable from Looking Glass for debugging
 let extPath = "";
@@ -95,6 +96,7 @@ class Controller {
                 w.raining = true;
                 w.spell = 1;
                 w.until = now + Math.max(60, this.weatherWet * 60);
+                w.next = this._planPhase(false);
             }
             if (w) w.snap = true;
             this._weatherTick(false);
@@ -188,14 +190,16 @@ class Controller {
         if (this.weather === "random") {
             let rnd = this.weatherRandom;
             if (now >= w.until) {
-                let dry = this.weatherDry * 60, wet = this.weatherWet * 60;
-                w.raining = w.until ? !w.raining : Math.random() < wet / (wet + dry);
-                let len = (w.raining ? wet : dry) * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
-                w.until = now + Math.max(30, len);
-                w.spell = 1 - rnd * 0.7 * Math.random();
+                // the next spell is planned one ahead, so the forecast is real
+                let first = !w.until;
+                let ph = w.next && !first ? w.next
+                    : this._planPhase(Math.random() < this.weatherWet / (this.weatherWet + this.weatherDry));
+                w.raining = ph.raining;
+                w.spell = ph.spell;
+                w.until = now + ph.len;
+                w.next = this._planPhase(!w.raining);
             }
-            // showers come and go a little even while it rains
-            w.target = w.raining ? w.spell * (1 - 0.3 * rnd * (0.5 + 0.5 * Math.sin(now / 37))) : 0;
+            w.target = this._spellTarget(w.raining, w.spell, now);
         } else {
             w.until = 0;
             w.target = this.weather === "off" ? 0 : 1;
@@ -206,12 +210,68 @@ class Controller {
         this._wander("rain", this.rainStrength, 0.05, 1, now);
         this._wander("fog", this.fog, 0, 1, now);
         this._wander("wind", this.wind, -1, 1, now);
+        this._writeStatus(now);
         let sig = [this.rainNow, this.fogNow, this.windNow].map(v => v.toFixed(2)).join(" ");
         if (sig !== w.sent) {
             w.sent = sig;
             this._live();
             this._soundUpd();
         }
+    }
+
+    _planPhase(raining) {
+        let rnd = this.weatherRandom;
+        let len = (raining ? this.weatherWet : this.weatherDry) * 60 * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
+        return { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random() };
+    }
+
+    // showers come and go a little even while it rains
+    _spellTarget(raining, spell, t) {
+        return raining ? spell * (1 - 0.3 * this.weatherRandom * (0.5 + 0.5 * Math.sin(t / 37))) : 0;
+    }
+
+    // What the weather will be in dt seconds, from what is already decided:
+    // the current and the planned next spell, the 1.5 min fades, and where
+    // the wandering amount and wind are heading.
+    _predict(dt, now) {
+        let w = this._wx, level = w.level, t = now, end = now + dt;
+        while (t < end) {
+            let step = Math.min(10, end - t);
+            t += step;
+            let target;
+            if (this.weather !== "random")
+                target = this.weather === "off" ? 0 : 1;
+            else if (t < w.until || !w.next)
+                target = this._spellTarget(w.raining, w.spell, t);
+            else if (t < w.until + w.next.len)
+                target = this._spellTarget(w.next.raining, w.next.spell, t);
+            else
+                target = this._spellTarget(!w.next.raining, 0.8, t);   // beyond what is planned: a guess
+            level += Math.max(-step / 90, Math.min(step / 90, target - level));
+        }
+        let glide = (key, base, range) => {
+            let d = this._wd && this._wd[key];
+            if (this.weather !== "random" || !d) return base;
+            let r = range * 0.15 / 60 * dt;
+            return d.v + Math.max(-r, Math.min(r, d.target - d.v));
+        };
+        return { rain: glide("rain", this.rainStrength, 0.95) * level, wind: glide("wind", this.wind, 2) };
+    }
+
+    // Live weather for the desklet, in the runtime dir (RAM), every 2 s.
+    _writeStatus(now) {
+        let w = this._wx;
+        let st = {
+            active: !!this.active, mode: this.weather,
+            rain: this.rainNow, fog: this.fogNow, wind: this.windNow, gusts: this.windGusts,
+            thunder: !!(this.soundOn && this.soundThunder) ? this.thunderFrequency : 0,
+            raining: this.weather === "random" ? w.raining : this.weather !== "off",
+            phaseLeft: this.weather === "random" ? Math.max(0, w.until - now) : -1,
+            forecast: [5, 10, 15, 20, 30].map(m => Object.assign({ min: m }, this._predict(m * 60, now))),
+        };
+        try {
+            GLib.file_set_contents(STATUS_PATH, JSON.stringify(st));
+        } catch (e) {}
     }
 
     _bindRoofKey() {
@@ -236,6 +296,7 @@ class Controller {
         global.display.disconnect(this._fsId);
         Main.layoutManager.disconnect(this._monId);
         Main.keybindingManager.removeHotKey("cinnamon-rain-roof");
+        try { Gio.File.new_for_path(STATUS_PATH).delete(null); } catch (e) {}   // desklet: "off"
         if (this._wxTimer)
             GLib.source_remove(this._wxTimer);
         this._wxTimer = 0;

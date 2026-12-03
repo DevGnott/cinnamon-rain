@@ -42,7 +42,10 @@ Then enable **Regen am Fenster** under *System Settings → Extensions* and add
 
 ## Usage
 
-The desklet switches the effect on and off, toggles sound, "over all
+The desklet shows the weather like a weather app: the current conditions,
+rain, wind and fog, and a forecast for the next 30 minutes (in random mode
+it is real: the next spell is planned ahead). "Wetter einstellen" opens the
+controls: it switches the effect on and off, toggles sound, "over all
 windows" and the weather mode, and has sliders for amount, fog,
 volume and wind (middle = calm). The gear opens all settings.
 
