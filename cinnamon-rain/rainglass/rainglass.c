@@ -319,8 +319,11 @@ static const char *FS_FINAL =
     "  float water = smoothstep(thr, thr + 0.05, h);\n"
     "  float clear = clamp(hc.a, 0.0, 1.0);\n"
     "  float f = fog * (1.0 - 0.85 * clear);\n"
-    "  vec3 bg = scene(p, 7.0 * pow(f, 1.7));\n"
-        "  bg = mix(bg, vec3(dot(bg, vec3(0.3, 0.59, 0.11))), 0.25 * f) * (1.0 - 0.12 * f) + 0.05 * f;\n"
+    // blur doubles with every mip level and the first ones barely show:
+    // a steep start makes each 10 % of the setting look like a step
+    "  vec3 bg = scene(p, 7.0 * pow(f, 0.6));\n"
+    "  float fh = pow(f, 0.7);\n"
+    "  bg = mix(bg, vec3(dot(bg, vec3(0.3, 0.59, 0.11))), 0.25 * fh) * (1.0 - 0.12 * fh) + 0.05 * fh;\n"
     "  vec3 col = bg;\n"
     "  if (water > 0.0) {\n"
     "    float edge = 1.0 - smoothstep(0.0, 0.45, h - thr);\n"          // 1 at the rim, 0 on a thick top
