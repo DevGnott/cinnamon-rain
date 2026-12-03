@@ -109,6 +109,7 @@ static struct {
     Inst addD[MAX_INST]; int naddD;     // new droplets for the persistent layer
     Inst erase[MAX_INST]; int nerase;   // wipe discs (sliding drops)
     Inst big[MAX_INST]; int nbig;
+    Inst film[MAX_INST]; int nfilm;     // stream water: drawn flatter than drops
     unsigned simFrame;
 
     Roof roofs[MAX_ROOFS]; int nroofs;
@@ -187,7 +188,7 @@ static const char *VS_BUMP =
 static const char *FS_BUMP =
     "#version 330 core\n"
     "in vec2 local; in float vs; in float vb;\n"
-    "uniform float mode;\n"
+    "uniform float mode, amp;\n"
     "out vec4 o;\n"
     "void main(){\n"
     "  float s = vs;\n"
@@ -197,7 +198,7 @@ static const char *FS_BUMP =
     "  float q = xs * xs + vy * vy;\n"
     "  if (mode > 0.5) { if (q > 0.85) discard; o = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
     "  if (q >= 1.0) discard;\n"
-    "  o = vec4(pow(1.0 - q, 1.5), 0.0, 0.0, 0.0);\n"
+    "  o = vec4(amp * pow(1.0 - q, 1.5), 0.0, 0.0, 0.0);\n"
     "}\n";
 
 static const char *FS_COPY =
@@ -693,7 +694,7 @@ static void update_nodes(float dt) {
     }
     node_grid_ok = 1;
     for (int i = 0; i < n; i++)
-        add_inst(S.big, &S.nbig, S.nodes[i].x, S.nodes[i].y, S.nodes[i].w, 0.6f, 0.0f);
+        add_inst(S.film, &S.nfilm, S.nodes[i].x, S.nodes[i].y, S.nodes[i].w, 0.6f, 0.0f);
 }
 
 // a sliding drop meets stream water ahead or beside it: takes it up, is
@@ -753,7 +754,7 @@ static void merge_pass(void) {
                 big->lobeA = atan2f(small->y - big->y, small->x - big->x);
                 big->lobeK = MIN(1.0f, big->lobeK * 0.5f + as / ab * 2.0f);
                 if (small->vy > big->vy) big->vy = small->vy;
-                if (big->vy > 0.0f) big->vy += S.px * 15.0f;     // a heavier drop speeds up
+                if (big->vy > 0.0f) big->vy += S.px * 6.0f;      // a heavier drop speeds up
                 if (big->vy > 0.0f)                                // and is pulled toward what it swallowed
                     big->drift = CLAMP(big->drift + CLAMP((small->x - big->x) / MAX(big->r, 1.0f), -1.0f, 1.0f) * 0.35f, -0.6f, 0.6f);
                 small->alive = 0;
@@ -808,7 +809,7 @@ static void roof_water(float dt) {
 static void simulate(float dt) {
     float P = S.px;
     float area = (S.W * (float)S.H) / (3840.0f * 2160.0f);
-    S.naddD = S.nerase = S.nbig = 0;
+    S.naddD = S.nerase = S.nbig = S.nfilm = 0;
 
     // rain hits the glass. Drops evaporate (see below), so how wet the glass
     // gets follows the amount setting instead of always filling up.
@@ -876,7 +877,7 @@ static void simulate(float dt) {
                 else if (d->vy < P * 4.0f) { d->vy = 0.0f; d->stick = 0.0f; }
             } else {
                 d->vy += g * (d->r / P) * P * 9.0f * dt;
-                d->vy = MIN(d->vy, P * (120.0f + 45.0f * d->r / P) * S.speed);   // big drops race down
+                d->vy = MIN(d->vy, P * (70.0f + 25.0f * d->r / P) * S.speed);    // big drops run faster, but don't race
                 // small and sticky drops brake often, big ones hardly ever
                 float stopRate = (0.08f + 0.9f * d->grip) * (1.0f - smoothstep_f(5.0f * P, 13.0f * P, d->r));
                 if (frand() < dt * stopRate) brake(d);
@@ -1115,6 +1116,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         }
         if (fresh) {
             glUseProgram(v->progBump);
+            glUniform1f(glGetUniformLocation(v->progBump, "amp"), 1.0f);
             glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
             glBlendEquation(GL_FUNC_ADD);
             glBlendFunc(GL_ONE, GL_ONE);
@@ -1143,7 +1145,12 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     glBlendFunc(GL_ONE, GL_ONE);
     glUseProgram(v->progBump);
     glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
+    glUniform1f(glGetUniformLocation(v->progBump, "amp"), 1.0f);
     draw_insts(v, S.big, S.nbig);
+    // a stream is a thin film, not a row of drops: low and wide, so it
+    // doesn't bulge like jelly
+    glUniform1f(glGetUniformLocation(v->progBump, "amp"), 0.35f);
+    draw_insts(v, S.film, S.nfilm);
     glDisable(GL_BLEND);
 
     // storm clouds into their small texture
