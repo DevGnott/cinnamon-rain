@@ -158,6 +158,22 @@
     "default": 0.4,
     "description": "Böen"
   },
+  "daylight": {
+    "type": "switch",
+    "default": true,
+    "description": "Tageszeit: Licht folgt der Uhrzeit (Nacht, Abendsonne)",
+    "tooltip": "Nachts wird es draußen dunkel und bläulich, bei tiefer Sonne warm. Nach dem Regen kommt tagsüber die Sonne heraus."
+  },
+  "latitude": {
+    "type": "scale",
+    "min": 30,
+    "max": 70,
+    "step": 1,
+    "default": 50,
+    "units": "°",
+    "description": "Breitengrad (für Sonnenauf- und -untergang)",
+    "dependency": "daylight"
+  },
   "header-sound": {
     "type": "header",
     "description": "Sound"

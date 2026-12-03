@@ -20,6 +20,7 @@
 //   FLASH <strength>
 //   STORM <0|1> <dir -1|1>              storm clouds come in / move on
 //   BOLT <strength>                      lightning (in the clouds, sometimes a visible channel)
+//   LIGHT <day> <warm> <sun> <bow>       time of day, low warm sun, sunshine after rain, rainbow (0..1)
 //   WINS <n> (<x> <y> <w> <h>)*          visible windows (device px)
 //   ROOFS <n> (<id> <x> <y> <w> <h>)*    windows that get a roof
 // Exits when stdin closes, so it never outlives the extension.
@@ -89,6 +90,7 @@ static struct {
     // settings
     float rain, speed, fog, px; int fps;
     float fogShown;              // fog glides to a new value instead of jumping
+    float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
     float flash, flashT;
 
@@ -202,6 +204,7 @@ static const char *FS_FINAL =
     "uniform float cover;\n"        // 0..1 how much of the sky they cover
     "uniform vec4 bolt;\n"          // x, seed, age, strength
     "uniform float boltVis;\n"
+    "uniform vec4 light;\n"         // daylight, warm low sun, sunshine, rainbow
     "out vec4 o;\n"
     "float h1(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
     "vec3 h3(vec2 p){ vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yxz + 33.33); return fract((q.xxy + q.yzz) * q.zyx); }\n"
@@ -295,6 +298,29 @@ static const char *FS_FINAL =
     "  c *= 1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)) - 0.25 * m * (1.0 - smoothstep(0.0, 0.5, y));\n"     // gloom below them
     "  return mix(c, cc, a);\n"
     "}\n"
+    // Time of day: at night the world outside is dark and bluish (lightning
+    // then stands out all the more), a low sun turns it warm. Sunshine after
+    // rain: brighter, more contrast. Now and then a rainbow over the middle screen.
+    "vec3 bowcol(float x){ return clamp(vec3(abs(x * 6.0 - 3.0) - 1.0, 2.0 - abs(x * 6.0 - 2.0), 2.0 - abs(x * 6.0 - 4.0)), 0.0, 1.0); }\n"
+    "vec3 daylight(vec2 p, vec3 c){\n"
+    "  float lum = dot(c, vec3(0.3, 0.59, 0.11));\n"
+    "  vec3 night = mix(vec3(lum), c, 0.45) * vec3(0.55, 0.66, 1.0) * 0.38;\n"
+    "  c = mix(night, c, light.x);\n"
+    "  c *= mix(vec3(1.0), vec3(1.2, 0.97, 0.76), light.y * 0.65);\n"
+    "  c = mix(c, pow(max(c, 0.0), vec3(0.88)) * 1.1 + vec3(0.025, 0.018, 0.0), light.z);\n"
+    "  if (light.w > 0.0) {\n"
+    "    vec4 m = mon[0];\n"                                           // the monitor in the middle
+    "    for (int i = 0; i < 4; i++) if (i < nmon && res.x * 0.5 >= mon[i].x && res.x * 0.5 < mon[i].x + mon[i].z) m = mon[i];\n"
+    "    vec2 ctr = vec2(m.x + m.z * 0.5, m.y + m.w * 1.35);\n"
+    "    float d = length(p - ctr) / (m.w * 1.05);\n"
+    "    float x = (d - 0.935) / 0.085;\n"                                 // 0 violet (inside) .. 1 red (outside)
+    "    float band = (1.0 - smoothstep(0.0, 0.2, -x)) * (1.0 - smoothstep(1.0, 1.2, x));\n"
+    "    float low = 1.0 - smoothstep(0.55, 0.95, (p.y - m.y) / m.w);\n"     // fades towards the horizon
+    "    c += mix(bowcol(1.0 - clamp(x, 0.0, 1.0)), vec3(0.8), 0.3) * band * low * light.w * 0.15;\n"
+    "    c += vec3(0.04) * (1.0 - smoothstep(0.9, 0.95, d)) * low * light.w;\n"   // brighter sky inside the bow
+    "  }\n"
+    "  return c;\n"
+    "}\n"
     "vec3 scene(vec2 p, float lod){\n"
     // fogged: a soft 5-tap blur one mip level finer, so the blur grows smoothly
     // instead of in visible steps from one mip level to the next
@@ -312,7 +338,8 @@ static const char *FS_FINAL =
     // sheets of rain sweeping across in a downpour
     "  float veil = clamp((rain - 3.0) * 0.07, 0.0, 0.22) * (0.5 + 0.8 * vn(vec2((p.x + p.y * slant) / res.y * 2.5 - t * 0.6, t * 0.05)));\n"
     "  c = mix(c, vec3(0.4, 0.43, 0.48) * (0.6 + 0.4 * dot(c, vec3(0.33))), veil);\n"
-    "  return c + vec3(0.55, 0.62, 0.72) * st * 0.22;\n"
+    "  c += vec3(0.55, 0.62, 0.72) * st * 0.22;\n"
+    "  return daylight(p, c);\n"
     "}\n"
     "void main(){\n"
     "  vec2 p = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);\n"
@@ -347,6 +374,8 @@ static const char *FS_FINAL =
     "    inside = mix(vec3(dot(inside, vec3(0.3, 0.59, 0.11))), inside, 1.15) * 1.12;\n"
     "    inside *= 1.0 - 0.6 * smoothstep(0.78, 1.0, edge);\n"
     "    inside += vec3(0.75, 0.8, 0.88) * 0.12 * smoothstep(0.3, 0.75, edge) * (1.0 - smoothstep(0.85, 1.0, edge)) * clamp(n.y, 0.0, 1.0);\n"
+    // sunshine: a small bright glint on the sun's side of every drop
+    "    inside += vec3(1.0, 0.96, 0.86) * light.z * light.x * 0.9 * pow(max(dot(n, vec2(-0.55, -0.83)), 0.0), 6.0) * smoothstep(0.55, 0.9, edge);\n"
 "    col = mix(bg, inside, water);\n"
     "  }\n"
     "  col += flash * 0.6;\n"
@@ -697,7 +726,7 @@ static void simulate(float dt) {
             // chance grows with its size (and with wind): a small drop may
             // hang for ages, a big one rarely waits long. No fixed threshold,
             // no fixed waiting time.
-            d->r -= P * 0.045f * (0.5f + d->seed) * dt;
+            d->r -= P * 0.045f * (0.5f + d->seed) * (1.0f + 3.0f * S.lightShown[2]) * dt;   // sunshine dries the pane
             float sz = smoothstep_f(3.5f * P, 12.0f * P, d->r);
             float go = sz * (0.15f + 1.0f * (1.0f - d->grip)) * (1.0f + fabsf(S.windEff));
             if (frand() < dt * go)
@@ -932,7 +961,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         if (now - v->evapUs > 500000) {
             v->evapUs = now;
             glUseProgram(v->progScale);
-            glUniform4f(glGetUniformLocation(v->progScale, "k"), 0.988f, 1.0f, 1.0f, 0.94f);
+            glUniform4f(glGetUniformLocation(v->progScale, "k"), powf(0.988f, 1.0f + 3.0f * S.lightShown[2]), 1.0f, 1.0f, 0.94f);
             glBlendEquation(GL_FUNC_ADD);
             glBlendFunc(GL_ZERO, GL_SRC_COLOR);
             fullquad(v);
@@ -996,6 +1025,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform1f(glGetUniformLocation(p, "cover"), S.cover);
         glUniform4fv(glGetUniformLocation(p, "bolt"), 1, S.bolt);
         glUniform1f(glGetUniformLocation(p, "boltVis"), S.boltVis);
+        glUniform4fv(glGetUniformLocation(p, "light"), 1, S.lightShown);
     } else {
         float rr[MAX_ROOFS * 4], ra[MAX_ROOFS];
         int n = 0;
@@ -1124,6 +1154,7 @@ static gboolean tick(gpointer d) {
         update_roofs(dt);
         update_clouds(dt);
         S.fogShown += (S.fog - S.fogShown) * MIN(1.0f, dt * 1.2f);
+        for (int i = 0; i < 4; i++) S.lightShown[i] += (S.light[i] - S.lightShown[i]) * MIN(1.0f, dt * 0.25f);
         simulate(dt);
         S.simFrame++;
     }
@@ -1224,6 +1255,8 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.boltVis = (b > a && (tok[2] || frand() < 0.45f + 0.5f * s)) ? 1.0f : 0.0f;
         S.flash = 0.1f + 0.3f * s;
         S.flashT = 0.45f;
+    } else if (tok[0] && !strcmp(tok[0], "LIGHT") && g_strv_length(tok) >= 5) {
+        for (int i = 0; i < 4; i++) S.light[i] = CLAMP((float)g_ascii_strtod(tok[i + 1], NULL), 0.0f, 1.0f);
     } else if (tok[0] && !strcmp(tok[0], "WINS")) {
         parse_wins(tok);
     } else if (tok[0] && !strcmp(tok[0], "ROOFS")) {
@@ -1296,6 +1329,7 @@ int main(int argc, char **argv) {
     srand((unsigned)g_get_monotonic_time());
     S.cdir = 1; S.cLead = S.cTrail = -1e6f; S.bolt[2] = 99.0f;
     S.fogShown = -1.0f;
+    S.light[0] = S.lightShown[0] = 1.0f;
     S.rain = 0.6f; S.speed = 1.0f; S.fog = 0.5f; S.fps = 30; S.px = 2.0f;
     gboolean above = argc > 1 && !strcmp(argv[1], "--above");
 

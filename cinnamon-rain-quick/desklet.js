@@ -155,12 +155,18 @@ class QuickDesklet extends Desklet.Desklet {
             return;
         }
         let soon = st.forecast && st.forecast[0] ? st.forecast[0].rain : 0;
-        let [icon, text] = this._condition(st.rain, st.wind, st.storm, st.fog, soon, st.stormComing);
+        let [icon, text] = this._condition(st.rain, st.wind, st.storm, st.fog, soon, st.stormComing, st.day, st.sun, st.showers);
         this._nowIcon.icon_name = icon;
         this._cond.text = text;
         let mins = m => m < 1.5 ? "gleich" : "in ca. " + Math.round(m) + " min";
-        if (st.stormComing && !(st.storm > 0.3))
+        if (st.bow > 0.3)
+            this._sub.text = "Regenbogen!";
+        else if (st.stormComing && !(st.storm > 0.3))
             this._sub.text = "Gewitter " + mins(st.stormIn / 60);
+        else if (st.showers && st.cell && st.cell.left > 0)
+            this._sub.text = "Schauer zieht " + mins(st.cell.left / 60) + " ab";
+        else if (st.showers && st.cell && st.cell.next > 0)
+            this._sub.text = "Nächster Schauer " + mins(st.cell.next / 60);
         else if (st.mode === "random")
             this._sub.text = st.raining ? "Regen hört " + mins(st.phaseLeft / 60) + " auf" : "Nächster Regen " + mins(st.phaseLeft / 60);
         else
@@ -177,7 +183,7 @@ class QuickDesklet extends Desklet.Desklet {
             let c = this._fc[i];
             if (!c) return;
             c.t.text = "+" + f.min + " min";
-            c.ic.icon_name = this._condition(f.rain, f.wind, f.storm ? 1 : 0, st.fog, f.rain)[0];
+            c.ic.icon_name = this._condition(f.rain, f.wind, f.storm ? 1 : 0, st.fog, f.rain, false, st.day)[0];
             c.v.text = f.rain < 0.02 ? "–" : Math.round(f.rain * 100) + " %";
         });
     }
@@ -188,12 +194,18 @@ class QuickDesklet extends Desklet.Desklet {
         return (w > 0 ? "→ " : "← ") + kmh + " km/h";
     }
 
-    _condition(rain, wind, storm, fog, soon, coming) {
+    _condition(rain, wind, storm, fog, soon, coming, day = 1, sun = 0, showers = false) {
+        let night = day < 0.3;
         if (storm > 0.3) return ["weather-storm-symbolic", rain > 1.2 ? "Unwetter" : "Gewitter"];
         if (coming && rain < 0.45) return ["weather-overcast-symbolic", "Gewitter zieht auf"];
-        if (rain < 0.02)
-            return soon > 0.05 ? ["weather-overcast-symbolic", "Regen zieht auf"]
-                : fog > 0.6 ? ["weather-overcast-symbolic", "Bewölkt"] : ["weather-few-clouds-symbolic", "Trocken"];
+        if (rain < 0.02) {
+            if (soon > 0.05) return ["weather-overcast-symbolic", showers ? "Zwischen den Schauern" : "Regen zieht auf"];
+            if (night) return sun > 0.05 || fog < 0.4 ? ["weather-clear-night-symbolic", "Klare Nacht"] : ["weather-few-clouds-night-symbolic", "Nacht, bewölkt"];
+            if (sun > 0.55) return ["weather-clear-symbolic", "Sonnig"];
+            if (sun > 0.2) return ["weather-few-clouds-symbolic", "Heiter"];
+            return ["weather-overcast-symbolic", "Bewölkt"];
+        }
+        if (showers && rain < 0.7) return ["weather-showers-scattered-symbolic", rain < 0.3 ? "Leichte Schauer" : "Schauer"];
         if (Math.abs(wind) > 0.6 && rain > 0.45) return ["weather-storm-symbolic", "Regensturm"];
         if (rain < 0.2) return ["weather-showers-scattered-symbolic", "Nieselregen"];
         if (rain < 0.45) return ["weather-showers-scattered-symbolic", "Leichter Regen"];

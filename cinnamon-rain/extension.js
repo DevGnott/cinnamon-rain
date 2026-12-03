@@ -12,6 +12,8 @@ const UUID = "cinnamon-rain";
 const SOUND_RETRY_S = 10;
 const STORM_RAIN = 1.5;      // 1.5 x the 100 % amount (twice the drops: the curve is steep)
 const STORM_LEAD_S = 150;    // clouds arrive this long before the storm's rain
+
+function smooth(a, b, x) { let t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
 const STATUS_PATH = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
 
 var ctl = null;   // var: reachable from Looking Glass for debugging
@@ -97,6 +99,8 @@ class Controller {
                 let now = GLib.get_monotonic_time() / 1e6;
                 w.raining = true;
                 w.spell = 1;
+                w.cur = { raining: true, spell: 1 };
+                w.curStart = now;
                 w.until = now + Math.max(60, this.weatherWet * 60);
                 w.next = this._planPhase(false);
             }
@@ -104,12 +108,15 @@ class Controller {
             this._weatherTick(false);
         });
         // weather: rain on/off/random, wind
-        this._wx = { raining: true, until: 0, level: 1, target: 1, spell: 1, sent: "", storm: null, mix: 0, dir: 1 };
+        this._wx = { raining: true, until: 0, level: 1, target: 1, spell: 1, sent: "", storm: null, mix: 0, dir: 1,
+                     cur: null, curStart: 0, gust: 0, sun: 0, bow: 0, bowUntil: 0, lastWet: 0, bowDone: false, light: [1, 0, 0, 0] };
         this.settings.bind("weather", "weather", () => this._weatherTick(true));
         this.settings.bind("weather-dry", "weatherDry", null);
         this.settings.bind("weather-wet", "weatherWet", null);
         this.settings.bind("weather-random", "weatherRandom", null);
         this.settings.bind("weather-anchor", "weatherAnchor", null);
+        this.settings.bind("daylight", "daylight", () => this._weatherTick(false));
+        this.settings.bind("latitude", "latitude", () => this._weatherTick(false));
         this.settings.bind("wind", "wind", () => { mine("wind"); live(); });
         this.settings.bind("wind-gusts", "windGusts", live);
         this._wx.level = this._wx.target = this.weather === "off" ? 0 : 1;
@@ -162,16 +169,18 @@ class Controller {
         return base + (STORM_RAIN - base) * this._wx.mix;
     }
     get fogNow() {
-        let base = this._drift("fog", this.fog);
+        let base = this._drift("fog", this.fog) * (1 - 0.75 * this._wx.sun);   // sunshine dries the pane
         return base + (Math.max(base, 0.6) - base) * this._wx.mix;
     }
     get windNow() {
         let base = this._drift("wind", this.wind);
+        let gs = this._wx.gust;   // gust front of a passing shower
+        if (gs > 0) base = Math.max(-1, Math.min(1, base + (base < -0.02 ? -1 : 1) * 0.5 * gs));
         let sw = this._wx.dir * Math.max(Math.abs(base), 0.8);
         return base + (sw - base) * this._wx.mix;
     }
     get gustsNow() {
-        let g = this.windGusts;
+        let g = Math.min(1, this.windGusts + 0.5 * this._wx.gust);
         return g + (Math.max(g, 0.85) - g) * this._wx.mix;
     }
     _drift(key, base) {
@@ -219,6 +228,8 @@ class Controller {
                     : this._planPhase(Math.random() < this.weatherWet / (this.weatherWet + this.weatherDry));
                 w.raining = ph.raining;
                 w.spell = ph.spell;
+                w.cur = ph;
+                w.curStart = now;
                 w.until = now + ph.len;
                 w.next = this._planPhase(!w.raining);
                 if (ph.storm && !w.storm)
@@ -227,8 +238,10 @@ class Controller {
             // the clouds of a coming storm show up a while before its rain
             if (!w.storm && !w.raining && w.next && w.next.storm && now >= w.until - STORM_LEAD_S)
                 w.storm = { from: now, rainAt: w.until, end: w.until + w.next.len, dir: this._stormDir() };
-            w.target = this._spellTarget(w.raining, w.spell, now);
+            w.target = this._phaseTarget(w.cur, w.curStart, now, w.raining, w.spell);
+            w.gust = this._cellGust(w.cur, w.curStart, now);
         } else {
+            w.gust = 0;
             w.until = 0;
             w.target = this.weather === "off" ? 0 : 1;
         }
@@ -240,14 +253,15 @@ class Controller {
         w.mix += Math.max(-2 / 90, Math.min(2 / 60, mt - w.mix));
         if (w.storm && this.lightning && !this._boltId)
             this._armBolt();
-        let step = (changed && this.weather !== "random") || w.snap ? 1 : 2 / 90;
+        let step = (changed && this.weather !== "random") || w.snap ? 1 : w.cur && w.cur.cells ? 2 / 40 : 2 / 90;
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
         this._wander("rain", this.rainStrength, this.weatherAnchor ? 0.05 : 0, 1, now);
         this._wander("fog", this.fog, 0, 1, now);
         this._wander("wind", this.wind, -1, 1, now);
+        this._sky(now);
         this._writeStatus(now);
-        let sig = [this.rainNow, this.fogNow, this.windNow, this.gustsNow].map(v => v.toFixed(2)).join(" ") + (w.storm ? " S" : "");
+        let sig = [this.rainNow, this.fogNow, this.windNow, this.gustsNow, ...w.light].map(v => v.toFixed(2)).join(" ") + (w.storm ? " S" : "");
         if (sig !== w.sent) {
             w.sent = sig;
             this._live();
@@ -258,8 +272,99 @@ class Controller {
     _planPhase(raining) {
         let rnd = this.weatherRandom;
         let len = (raining ? this.weatherWet : this.weatherDry) * 60 * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
-        return { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random(),
-                 storm: raining && Math.random() < this.stormChance };
+        let ph = { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random(),
+                   storm: raining && Math.random() < this.stormChance,
+                   clear: 0.25 + 0.75 * Math.random() };   // dry spells: sunny or grey
+        if (raining && !ph.storm && Math.random() < 0.5) {
+            // showers: cells pass by one after another, each its own length and
+            // strength, with a gust front just before it; between them it only
+            // drizzles or stays dry (sometimes with sun)
+            ph.cells = [];
+            ph.drizzle = Math.random() < 0.5 ? 0 : 0.06 + 0.1 * Math.random();
+            let t = 15 + Math.random() * 60;
+            while (t < ph.len - 120) {
+                let dur = 150 + Math.random() * 390;
+                ph.cells.push({ at: t, dur, peak: 0.55 + 0.75 * Math.random(), gust: 0.25 + 0.6 * Math.random() });
+                t += dur * (0.6 + 0.5 * Math.random()) + 60 + Math.random() * 300 * (0.3 + rnd);
+            }
+            if (!ph.cells.length) delete ph.cells;
+        }
+        return ph;
+    }
+
+    // how much it rains in a phase at time t (0..~1.3, times the amount setting)
+    _phaseTarget(ph, start, t, raining, spell) {
+        if (!ph) return this._spellTarget(raining, spell, t);
+        if (!ph.raining) return 0;
+        if (!ph.cells) return this._spellTarget(true, ph.spell, t);
+        let lv = ph.drizzle;
+        for (let c of ph.cells) {
+            let x = (t - start - c.at) / c.dur;
+            if (x > 0 && x < 1) lv = Math.max(lv, c.peak * smooth(0, 0.22, x) * (1 - smooth(0.55, 1, x)));
+        }
+        return lv;
+    }
+
+    // the gust front of a shower cell, strongest shortly before its rain
+    _cellGust(ph, start, t) {
+        if (!ph || !ph.cells) return 0;
+        let g = 0;
+        for (let c of ph.cells) {
+            let d = (t - start - c.at - c.dur * 0.1) / 40;
+            g = Math.max(g, c.gust * Math.exp(-d * d));
+        }
+        return g;
+    }
+
+    // the cell of the current showers: seconds until the next one, or until this one is gone
+    _cellInfo(now) {
+        let w = this._wx, ph = w.cur;
+        if (this.weather !== "random" || !ph || !ph.cells) return null;
+        for (let c of ph.cells) {
+            let a = w.curStart + c.at;
+            if (now < a) return { next: a - now, left: -1 };
+            if (now < a + c.dur) return { next: -1, left: a + c.dur - now };
+        }
+        return { next: -1, left: -1 };
+    }
+
+    // How high the sun is (degrees), from the clock, the date and the
+    // latitude setting; the longitude is guessed from the time zone.
+    _sunElev() {
+        let d = GLib.DateTime.new_now_local();
+        let off = d.get_utc_offset() / 3.6e9;
+        let lon = (off - (d.is_daylight_savings() ? 1 : 0)) * 15;
+        let lat = this.latitude * Math.PI / 180;
+        let decl = 23.44 * Math.PI / 180 * Math.sin(2 * Math.PI * (284 + d.get_day_of_year()) / 365);
+        let utc = d.get_hour() + d.get_minute() / 60 + d.get_seconds() / 3600 - off;
+        let ha = (utc + lon / 15 - 12) * 15 * Math.PI / 180;
+        return Math.asin(Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(ha)) * 180 / Math.PI;
+    }
+
+    // Light outside: day/night, a warm low sun, sunshine when the rain is
+    // over (it dries the pane), and sometimes a rainbow right after a shower.
+    _sky(now) {
+        let w = this._wx;
+        let h = this.daylight ? this._sunElev() : 35;
+        w.elev = h;
+        let day = smooth(-7, 6, h);
+        let rain = this.rainNow;
+        let warm = Math.max(0, 1 - Math.abs(h - 2) / 11) * (1 - 0.75 * Math.min(1, rain * 2 + w.mix));
+        let clear = 0;
+        if (this.weather === "off") clear = 0.85;
+        else if (this.weather === "random") clear = w.cur ? (w.cur.raining ? (w.cur.cells ? 0.6 * (w.cur.clear || 0.5) : 0) : (w.cur.clear || 0.6)) : 0.6;
+        let sunT = rain < 0.03 && !w.storm ? clear * day : 0;
+        w.sun += Math.max(-2 / 30, Math.min(2 / 90, sunT - w.sun));
+        // a rainbow: the sun comes out while the shower moves on
+        if (rain > 0.08) { w.lastWet = now; w.bowDone = false; }
+        else if (rain < 0.03 && !w.bowDone && now - w.lastWet < 20 && w.lastWet) {
+            w.bowDone = true;
+            if (sunT > 0.4 && h > 3 && h < 42 && Math.random() < 0.35)
+                w.bowUntil = now + 180 + Math.random() * 240;
+        }
+        let bowT = now < w.bowUntil ? Math.min(1, w.sun * 1.4) : 0;
+        w.bow += Math.max(-2 / 60, Math.min(2 / 40, bowT - w.bow));
+        w.light = [day, warm, w.sun, w.bow];
     }
 
     _stormDir() {
@@ -275,6 +380,8 @@ class Controller {
         if (this.weather === "random") {
             w.raining = true;
             w.spell = 1;
+            w.cur = { raining: true, spell: 1, storm: true };
+            w.curStart = now;
             w.until = w.storm.end;
             w.next = this._planPhase(false);
         }
@@ -336,12 +443,13 @@ class Controller {
             if (this.weather !== "random")
                 target = this.weather === "off" ? 0 : 1;
             else if (t < w.until || !w.next)
-                target = this._spellTarget(w.raining, w.spell, t);
+                target = this._phaseTarget(w.cur, w.curStart, t, w.raining, w.spell);
             else if (t < w.until + w.next.len)
-                target = this._spellTarget(w.next.raining, w.next.spell, t);
+                target = this._phaseTarget(w.next, w.until, t);
             else
                 target = this._spellTarget(!w.next.raining, 0.8, t);   // beyond what is planned: a guess
-            level += Math.max(-step / 90, Math.min(step / 90, target - level));
+            let sp = (t < w.until ? w.cur : w.next) && (t < w.until ? w.cur : w.next).cells ? 40 : 90;
+            level += Math.max(-step / sp, Math.min(step / sp, target - level));
         }
         let storm = (w.storm && end >= w.storm.rainAt && end < w.storm.end) ||
             (this.weather === "random" && w.next && w.next.storm && end >= w.until && end < w.until + w.next.len);
@@ -369,6 +477,8 @@ class Controller {
             stormIn: w.storm ? Math.max(0, w.storm.rainAt - now) : -1,
             raining: this.weather === "random" ? w.raining : this.weather !== "off",
             phaseLeft: this.weather === "random" ? Math.max(0, w.until - now) : -1,
+            showers: !!(this.weather === "random" && w.cur && w.cur.cells && w.raining), cell: this._cellInfo(now),
+            day: w.light[0], sun: w.sun, bow: w.bow, elev: w.elev,
             forecast: [5, 10, 15, 20, 30].map(m => Object.assign({ min: m }, this._predict(m * 60, now))),
         };
         try {
@@ -545,6 +655,7 @@ class PhysicsRain {
         let c = this._ctl;
         this._send("CFG " + [c.rainNow.toFixed(3), c.rainSpeed, c.fogNow.toFixed(3), c.fps, global.ui_scale || 1, c.windNow.toFixed(3), c.gustsNow.toFixed(3)].join(" "));
         this._send("STORM " + (c._wx.storm ? 1 : 0) + " " + c._wx.dir);
+        this._send("LIGHT " + c._wx.light.map(v => v.toFixed(3)).join(" "));
     }
 
     onFullscreenChanged() {
