@@ -192,7 +192,9 @@ class Controller {
     // One slowly wandering value: every 1-4 minutes it picks a new goal near
     // where it is (how far: weather-random), pulled a bit back towards the
     // setting, and glides there at most 15 % of its range per minute.
-    _wander(key, base, lo, hi, now) {
+    // pull: without the anchor, drift back toward this value (fog: mostly a
+    // clear pane with fogged spells, instead of getting stuck fogged up)
+    _wander(key, base, lo, hi, now, pull) {
         this._wd = this._wd || {};
         let d = this._wd[key];
         if (!d || this.weather !== "random") {
@@ -207,6 +209,8 @@ class Controller {
                 // anchored: stays in a band around the setting (wider with more randomness)
                 let band = (hi - lo) * (0.1 + 0.25 * this.weatherRandom);
                 goal = Math.max(base - band, Math.min(base + band, goal + 0.3 * (base - d.v)));
+            } else if (pull !== undefined) {
+                goal += 0.35 * (pull - d.v);
             }
             d.target = Math.max(lo, Math.min(hi, goal));
             d.next = now + 60 + Math.random() * 180;
@@ -258,7 +262,7 @@ class Controller {
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
         this._wander("rain", this.rainStrength, this.weatherAnchor ? 0.05 : 0, 1, now);
-        this._wander("fog", this.fog, 0, 1, now);
+        this._wander("fog", this.fog, 0, 1, now, 0.08);
         this._wander("wind", this.wind, -1, 1, now);
         this._sky(now);
         this._writeStatus(now);

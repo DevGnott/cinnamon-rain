@@ -54,6 +54,7 @@ typedef struct {
     float relax;            // how fast it rounds off after stopping, 1/s
     float lobeA, lobeK;     // bulge left by the last drop it swallowed: direction, strength
     float layX, layY;       // its water strand is laid down up to here
+    float r0;               // size when it started sliding: only big ones become streams
     int alive;
 } Drop;
 
@@ -686,6 +687,8 @@ static void merge_pass(void) {
                 big->lobeK = MIN(1.0f, big->lobeK * 0.5f + as / ab * 2.0f);
                 if (small->vy > big->vy) big->vy = small->vy;
                 if (big->vy > 0.0f) big->vy += S.px * 15.0f;     // a heavier drop speeds up
+                if (big->vy > 0.0f)                                // and is pulled toward what it swallowed
+                    big->drift = CLAMP(big->drift + CLAMP((small->x - big->x) / MAX(big->r, 1.0f), -1.0f, 1.0f) * 0.35f, -0.6f, 0.6f);
                 small->alive = 0;
             }
         }
@@ -705,6 +708,7 @@ static void brake(Drop *d) {
 static void start_slide(Drop *d, float budget) {
     d->vy = S.px * 8.0f;
     d->layX = d->x; d->layY = d->y;
+    d->r0 = d->r;
     d->budget = budget;
     d->stick = 0.0f;
     d->drift = CLAMP(d->drift + (frand() - 0.5f) * 0.3f, -0.6f, 0.6f);
@@ -790,13 +794,19 @@ static void simulate(float dt) {
             }
             d->stretch *= 1.0f - MIN(1.0f, dt * d->relax);
         } else {
+            // In heavy rain most sliding drops become streams: they draw a
+            // water strand as wide as themselves and keep running until their
+            // water is used up; they only stutter, never stop.
+            int strand = d->r >= 3.5f * P && d->r0 >= 5.0f * P && fmodf(d->seed * 91.7f, 1.0f) < 0.55f * smoothstep_f(0.5f, 1.2f, S.rain);
+            if (strand) { d->budget = -1.0f; if (d->stick > 0.15f) d->stick = 0.04f + 0.1f * frand(); }
             // Braking: the drop runs onto drier glass and slows down over a
             // random time at a random rate. Sometimes it only hesitates and
             // picks up again, sometimes it comes to rest.
             if (d->stick > 0.0f) {
                 d->stick -= dt;
                 d->vy *= expf(-d->bk * dt);
-                if (d->vy < P * 4.0f) { d->vy = 0.0f; d->stick = 0.0f; }
+                if (strand) d->vy = MAX(d->vy, P * 10.0f);
+                else if (d->vy < P * 4.0f) { d->vy = 0.0f; d->stick = 0.0f; }
             } else {
                 d->vy += g * (d->r / P) * P * 9.0f * dt;
                 d->vy = MIN(d->vy, P * (120.0f + 45.0f * d->r / P) * S.speed);   // big drops race down
@@ -821,7 +831,8 @@ static void simulate(float dt) {
                 if (!d->alive) continue;
                 float xOld = d->x;
                 d->x += (d->drift * 0.25f + S.windEff * 0.55f) * dy + (frand() - 0.5f) * P * 0.5f;
-                if (frand() < dt * 1.5f) d->drift = CLAMP(d->drift + (frand() - 0.5f) * 0.5f, -0.6f, 0.6f);
+                // streams meander: they change course more often
+                if (frand() < dt * (strand ? 4.0f : 1.5f)) d->drift = CLAMP(d->drift + (frand() - 0.5f) * (strand ? 0.8f : 0.5f), -0.6f, 0.6f);
                 d->trail += dy;
                 // wipe the whole way it moved this frame, not just where it is
                 // now: fast drops would otherwise leave a row of circles
@@ -836,19 +847,19 @@ static void simulate(float dt) {
                 // it stops, and later beads up and dries (persistent layer).
                 // A few slide as clean drops. Laid one radius behind, where
                 // this frame's wipe doesn't reach.
-                if (fmodf(d->seed * 91.7f, 1.0f) < 0.75f) {
+                if (strand) {
                     float ey = yOld - d->r * 0.9f, len = ey - d->layY;
                     if (len > 6.0f * d->r || len < -d->r) { d->layX = xOld; d->layY = ey; }   // jumped (merge): start anew
                     else if (len > 0.0f) {
-                        float rs = d->r * 0.3f;
-                        int nk = MIN(24, 1 + (int)(len / (rs * 0.5f)));
+                        float rs = d->r * 0.9f;                       // as wide as the drop
+                        int nk = MIN(24, 1 + (int)(len / rs));
                         for (int k = 1; k <= nk; k++) {
                             float f = (float)k / nk;
                             add_inst(S.addD, &S.naddD, d->layX + (xOld - d->layX) * f, d->layY + len * f,
-                                     rs * (0.75f + 0.4f * frand()), 0.3f, 0.0f);
+                                     rs * (0.75f + 0.4f * frand()), 0.6f, 0.0f);   // stretched: joins up without piling high
                         }
                         d->layX = xOld; d->layY = ey;
-                        d->r = sqrtf(MAX(d->r * d->r - 0.03f * rs * len, 0.0f));
+                        d->r = sqrtf(MAX(d->r * d->r - 0.01f * d->r * len, 0.0f));
                     }
                 }
                 // leaves small drops behind and loses water doing so
