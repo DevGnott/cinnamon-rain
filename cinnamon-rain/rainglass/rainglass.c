@@ -73,7 +73,7 @@ typedef struct {
     GtkWidget *win, *area;
     GLuint quadVao, quadVbo, instVao, instVbo;
     GLuint progBump, progCopy, progScale, progFinal;
-    GLuint texD, fboD, texH, fboH, texWall;
+    GLuint texD, fboD, texH, fboH, texWall, texC, fboC, progCloud;
     int wallW, wallH;
     gboolean wallDirty, ready;
     unsigned simSeen;
@@ -90,6 +90,9 @@ static struct {
     // settings
     float rain, speed, fog, px; int fps;
     float fogShown;              // fog glides to a new value instead of jumping
+    unsigned frameNo;
+    int curFps, moving;          // timer rate now (low when idle), drops sliding
+    float idleT;                 // seconds nothing has moved
     float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
     float flash, flashT;
@@ -191,6 +194,62 @@ static const char *FS_SCALE =
     "uniform vec4 k; out vec4 o;\n"
     "void main(){ o = k; }\n";
 
+// Storm clouds, drawn at 1/16 of the pixels into a small texture (they are
+// soft, so it does not show) that the final pass lays over the scene:
+// rgb = cloud colour * coverage, a = what is left of the scene behind them.
+static const char *FS_CLOUD =
+    "#version 330 core\n"
+    "uniform vec2 res, csize;\n"
+    "uniform vec4 cl, bolt;\n"
+    "uniform float cover, t;\n"
+    "out vec4 o;\n"
+    // ponytail: noise helpers duplicated from FS_FINAL, share a string if they grow
+    "float h1(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
+    "float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
+    "  return mix(mix(h1(i), h1(i + vec2(1.0, 0.0)), f.x), mix(h1(i + vec2(0.0, 1.0)), h1(i + 1.0), f.x), f.y); }\n"
+    "float fbm(vec2 p){ float a = 0.5, s = 0.0; mat2 m = mat2(1.6, 1.2, -1.2, 1.6);\n"
+    "  for (int i = 0; i < 5; i++) { s += a * vn(p); p = m * p + 3.1; a *= 0.5; } return s; }\n"
+    "vec4 cloud(vec2 p){\n"
+    "  float H = res.y;\n"
+    "  float u = cl.z > 0.0 ? p.x : res.x - p.x;\n"
+    "  float ut = u - cl.w;\n"                                         // travels with the clouds
+    "  float y = p.y / H;\n"
+    "  const float K = 0.26;\n"                                      // how far down they reach (of the height)
+    "  float ys = y * (0.42 / K);\n"
+    "  vec2 q = vec2(ut / H * 1.7, ys * 4.2);\n"
+    // a billowed, rounded side edge: lumps of cloud, not a smear
+    "  float nf = (fbm(vec2(ut / H * 2.6, ys * 2.6) + 4.0) - 0.5) * 0.35 * H + (vn(vec2(ys * 5.0, ut / H)) - 0.5) * 0.12 * H;\n"
+    "  float m = clamp((cl.x - u + nf) / (0.7 * H), 0.0, 1.0) * clamp((u - cl.y + nf) / (0.7 * H), 0.0, 1.0);\n"
+    "  m = m * (2.0 - m);\n"
+    "  float age = bolt.z, s = bolt.w;\n"
+    "  float fl = s * (step(age, 0.05) + 0.7 * step(0.09, age) * step(age, 0.13) + 0.5 * step(0.19, age) * step(age, 0.24) + 0.25 * exp(-age * 9.0));\n"
+    "  if (m <= 0.001 || y > K * 1.7) return vec4(0.0, 0.0, 0.0, 1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)));\n"
+    "  float back = smoothstep(0.0, 0.9 * H, cl.x - u) * smoothstep(0.0, 0.9 * H, u - cl.y);\n"
+    "  vec2 w = vec2(fbm(q + vec2(0.0, t * 0.004)), fbm(q + vec2(5.2, 1.3) - vec2(t * 0.003, 0.0)));\n"
+    "  float n = fbm(q + 1.8 * w);\n"                                   // warped: billows and torn bits
+    "  float th = m * (0.6 + 0.4 * back) * (0.6 + 0.55 * fbm(vec2(ut / H * 0.6, 3.0)));\n"
+    "  float d = th - y / K + 0.85 * (n - 0.5);\n"
+    // fine billows and torn bits wherever the cloud ends (below and at its front)
+    "  float fine = fbm(vec2(ut / H * 9.0, ys * 11.0) + 3.0 * w);\n"
+    "  d += 0.4 * (fine - 0.5) * (1.0 - smoothstep(0.0, 0.45, d)) - 0.25 * (1.0 - m);\n"   // torn, ragged underside
+    "  float a = smoothstep(0.0, 0.12, d) * (0.75 + 0.25 * smoothstep(0.0, 0.3, d));\n"
+    "  float dens = smoothstep(0.0, 0.6, d);\n"
+    // layered striations along the base, lumps hanging below it
+    "  float str = vn(vec2(ut / H * 0.8, ys * 26.0 + 3.0 * w.x));\n"
+    "  float roll = fbm(vec2(ut / H * 0.45 + 0.4 * w.y, ys * 7.0 - 0.6 * th));\n"         // broad rolls along the base
+    "  vec3 thin = vec3(0.4, 0.42, 0.47), deep = vec3(0.07, 0.08, 0.1);\n"
+    "  vec3 cc = mix(thin, deep, dens * (0.55 + 0.6 * roll)) * (0.6 + 0.8 * n) * (0.8 + 0.4 * fine) * (0.88 + 0.24 * str);\n"
+    "  cc *= 0.8 + 0.45 * smoothstep(0.35, 0.75, roll) * (1.0 - smoothstep(0.0, 0.45, ys));\n"
+    "  cc += vec3(0.05, 0.05, 0.04) * (1.0 - dens) * smoothstep(0.4, 0.8, w.y);\n"      // a little light through thin parts
+    // lightning inside: thin parts light up most
+    "  float gx = (p.x - bolt.x) / (0.22 * H * (1.0 + h1(vec2(bolt.y, 1.0))));\n"
+    "  float glow = fl * exp(-gx * gx) * (1.0 - 0.55 * dens) * (0.6 + 0.8 * n);\n"
+    "  cc = cc * (1.0 + 2.6 * glow * vec3(0.9, 0.95, 1.1)) + vec3(0.6, 0.65, 0.85) * glow * 0.18;\n"   // lit from inside: keeps its texture
+    "  float G = 1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)) - 0.25 * m * (1.0 - smoothstep(0.0, 0.5, y));\n"     // gloom below them
+    "  return vec4(cc * a, (1.0 - a) * G);\n"
+    "}\n"
+    "void main(){ o = cloud(vec2(gl_FragCoord.x / csize.x * res.x, gl_FragCoord.y / csize.y * 0.5 * res.y)); }\n";
+
 static const char *FS_FINAL =
     "#version 330 core\n"
     "uniform sampler2D texH;\n"
@@ -204,6 +263,7 @@ static const char *FS_FINAL =
     "uniform float cover;\n"        // 0..1 how much of the sky they cover
     "uniform vec4 bolt;\n"          // x, seed, age, strength
     "uniform float boltVis;\n"
+    "uniform sampler2D cloudTex;\n"
     "uniform vec4 light;\n"         // daylight, warm low sun, sunshine, rainbow
     "out vec4 o;\n"
     "float h1(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
@@ -251,16 +311,6 @@ static const char *FS_FINAL =
     "vec3 storm(vec2 p, vec3 c){\n"
     "  float H = res.y;\n"
     "  if (cl.x <= -0.5 * H) return c;\n"
-    "  float u = cl.z > 0.0 ? p.x : res.x - p.x;\n"
-    "  float ut = u - cl.w;\n"                                         // travels with the clouds
-    "  float y = p.y / H;\n"
-    "  const float K = 0.26;\n"                                      // how far down they reach (of the height)
-    "  float ys = y * (0.42 / K);\n"
-    "  vec2 q = vec2(ut / H * 1.7, ys * 4.2);\n"
-    // a billowed, rounded side edge: lumps of cloud, not a smear
-    "  float nf = (fbm(vec2(ut / H * 2.6, ys * 2.6) + 4.0) - 0.5) * 0.35 * H + (vn(vec2(ys * 5.0, ut / H)) - 0.5) * 0.12 * H;\n"
-    "  float m = clamp((cl.x - u + nf) / (0.7 * H), 0.0, 1.0) * clamp((u - cl.y + nf) / (0.7 * H), 0.0, 1.0);\n"
-    "  m = m * (2.0 - m);\n"
     // bolt below the cloud base (drawn first, the cloud hides where it starts)
     "  float age = bolt.z, s = bolt.w;\n"
     "  float fl = s * (step(age, 0.05) + 0.7 * step(0.09, age) * step(age, 0.13) + 0.5 * step(0.19, age) * step(age, 0.24) + 0.25 * exp(-age * 9.0));\n"
@@ -273,30 +323,9 @@ static const char *FS_FINAL =
     "    b += 0.55 * bline(p, xb, yb, yb + H * (0.12 + 0.15 * h1(vec2(bolt.y, 3.0))), bolt.y + 31.0, side * 0.45);\n"
     "    c += vec3(0.85, 0.88, 1.0) * b * fl * 1.6;\n"
     "  }\n"
-    "  if (m <= 0.001 || y > K * 1.7) return c * (1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)));\n"
-    "  float back = smoothstep(0.0, 0.9 * H, cl.x - u) * smoothstep(0.0, 0.9 * H, u - cl.y);\n"
-    "  vec2 w = vec2(fbm(q + vec2(0.0, t * 0.004)), fbm(q + vec2(5.2, 1.3) - vec2(t * 0.003, 0.0)));\n"
-    "  float n = fbm(q + 1.8 * w);\n"                                   // warped: billows and torn bits
-    "  float th = m * (0.6 + 0.4 * back) * (0.6 + 0.55 * fbm(vec2(ut / H * 0.6, 3.0)));\n"
-    "  float d = th - y / K + 0.85 * (n - 0.5);\n"
-    // fine billows and torn bits wherever the cloud ends (below and at its front)
-    "  float fine = fbm(vec2(ut / H * 9.0, ys * 11.0) + 3.0 * w);\n"
-    "  d += 0.4 * (fine - 0.5) * (1.0 - smoothstep(0.0, 0.45, d)) - 0.25 * (1.0 - m);\n"   // torn, ragged underside
-    "  float a = smoothstep(0.0, 0.12, d) * (0.75 + 0.25 * smoothstep(0.0, 0.3, d));\n"
-    "  float dens = smoothstep(0.0, 0.6, d);\n"
-    // layered striations along the base, lumps hanging below it
-    "  float str = vn(vec2(ut / H * 0.8, ys * 26.0 + 3.0 * w.x));\n"
-    "  float roll = fbm(vec2(ut / H * 0.45 + 0.4 * w.y, ys * 7.0 - 0.6 * th));\n"         // broad rolls along the base
-    "  vec3 thin = vec3(0.4, 0.42, 0.47), deep = vec3(0.07, 0.08, 0.1);\n"
-    "  vec3 cc = mix(thin, deep, dens * (0.55 + 0.6 * roll)) * (0.6 + 0.8 * n) * (0.8 + 0.4 * fine) * (0.88 + 0.24 * str);\n"
-    "  cc *= 0.8 + 0.45 * smoothstep(0.35, 0.75, roll) * (1.0 - smoothstep(0.0, 0.45, ys));\n"
-    "  cc += vec3(0.05, 0.05, 0.04) * (1.0 - dens) * smoothstep(0.4, 0.8, w.y);\n"      // a little light through thin parts
-    // lightning inside: thin parts light up most
-    "  float gx = (p.x - bolt.x) / (0.22 * H * (1.0 + h1(vec2(bolt.y, 1.0))));\n"
-    "  float glow = fl * exp(-gx * gx) * (1.0 - 0.55 * dens) * (0.6 + 0.8 * n);\n"
-    "  cc = cc * (1.0 + 2.6 * glow * vec3(0.9, 0.95, 1.1)) + vec3(0.6, 0.65, 0.85) * glow * 0.18;\n"   // lit from inside: keeps its texture
-    "  c *= 1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)) - 0.25 * m * (1.0 - smoothstep(0.0, 0.5, y));\n"     // gloom below them
-    "  return mix(c, cc, a);\n"
+    "  float y = p.y / H;\n"
+    "  if (y < 0.5) { vec4 k = texture(cloudTex, vec2(p.x / res.x, y / 0.5)); return c * k.a + k.rgb; }\n"
+    "  return c * (1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)));\n"
     "}\n"
     // Time of day: at night the world outside is dark and bluish (lightning
     // then stands out all the more), a low sun turns it warm. Sunshine after
@@ -826,6 +855,7 @@ static void simulate(float dt) {
     // up into one organic water body instead of a perfect circle/teardrop.
     int n = 0;
     float tt = (float)S.t;
+    S.moving = 0;
     for (int i = 0; i < S.ndrops; i++) {
         if (!S.drops[i].alive) continue;
         S.drops[n] = S.drops[i];
@@ -834,6 +864,7 @@ static void simulate(float dt) {
         float s2 = fmodf(d->seed * 13.71f, 1.0f), s3 = fmodf(d->seed * 71.37f, 1.0f);
         d->lobeK *= 1.0f - MIN(1.0f, dt * (0.3f + 0.8f * s3));
         if (d->vy > 0.0f || d->stretch > 0.15f) {
+            S.moving++;
             // sliding: rounded head, water dragging behind, wobbling while it moves
             float mv = MIN(1.0f, d->vy / (P * 40.0f));
             float wob = sinf(tt * (5.0f + 4.0f * d->seed) + a) * d->r * 0.12f * mv;
@@ -999,6 +1030,21 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     draw_insts(v, S.big, S.nbig);
     glDisable(GL_BLEND);
 
+    // storm clouds into their small texture
+    if (!v->overlay && S.cLead > -0.5f * S.H) {
+        glBindFramebuffer(GL_FRAMEBUFFER, v->fboC);
+        glViewport(0, 0, MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        GLuint pc = v->progCloud;
+        glUseProgram(pc);
+        glUniform2f(glGetUniformLocation(pc, "res"), S.W, S.H);
+        glUniform2f(glGetUniformLocation(pc, "csize"), MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        glUniform4f(glGetUniformLocation(pc, "cl"), S.cLead, S.cTrail, (float)S.cdir, S.cDrift);
+        glUniform4fv(glGetUniformLocation(pc, "bolt"), 1, S.bolt);
+        glUniform1f(glGetUniformLocation(pc, "cover"), S.cover);
+        glUniform1f(glGetUniformLocation(pc, "t"), (float)fmod(S.t, 10000.0));
+        fullquad(v);
+    }
+
     // final pass to the window
     gtk_gl_area_attach_buffers(area);
     glViewport(0, 0, S.W, S.H);
@@ -1025,6 +1071,9 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform1f(glGetUniformLocation(p, "cover"), S.cover);
         glUniform4fv(glGetUniformLocation(p, "bolt"), 1, S.bolt);
         glUniform1f(glGetUniformLocation(p, "boltVis"), S.boltVis);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, v->texC);
+        glUniform1i(glGetUniformLocation(p, "cloudTex"), 2);
         glUniform4fv(glGetUniformLocation(p, "light"), 1, S.lightShown);
     } else {
         float rr[MAX_ROOFS * 4], ra[MAX_ROOFS];
@@ -1097,6 +1146,8 @@ static void on_realize(GtkGLArea *area, gpointer data) {
     make_target(&v->texH, &v->fboH, S.hw, S.hh);
     if (!v->overlay) {
         make_target(&v->texD, &v->fboD, S.hw, S.hh);
+        make_target(&v->texC, &v->fboC, MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        v->progCloud = program(VS_QUAD, FS_CLOUD);
         load_wallpaper(v);
     }
     v->ready = TRUE;
@@ -1118,6 +1169,8 @@ static void update_roofs(float dt) {
 // Storm clouds come in with the wind: the front crosses the screen in about
 // 2.5 minutes, then they keep drifting slowly; when the storm ends the back
 // edge moves through the same way.
+static void restart_timer(void);
+
 static void update_clouds(float dt) {
     float off = -0.6f * S.H, far = S.W + 0.6f * S.H;
     float fast = (far - off) / 150.0f;
@@ -1162,17 +1215,42 @@ static gboolean tick(gpointer d) {
         S.flashT -= dt;
         S.flash = S.flashT <= 0.0f ? 0.0f : S.flash * 0.8f + (fmodf(S.flashT, 0.22f) > 0.15f ? 0.2f : 0.0f);
     }
+    // Power: the overlay over all windows makes the compositor redraw every
+    // window below it, so above 20 fps it is drawn every second frame only.
+    // When nothing moves (no rain, nothing sliding, no clouds, flashes, fades,
+    // flowing roofs) the whole thing idles at 4 fps.
+    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f
+        || fabsf(S.fog - S.fogShown) > 0.003f;
+    for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
+    for (int i = 0; i < S.nroofs; i++) {
+        Roof *r = &S.roofs[i];
+        busy |= r->gone || r->appear < 1.0f || r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f;
+    }
+    S.idleT = busy ? 0.0f : S.idleT + dt;
+    int want = S.idleT > 2.0f ? 4 : S.fps;
+    if (want != S.curFps) { S.curFps = want; restart_timer(); }
+    S.frameNo++;
+    int ovDiv = S.curFps > 20 ? 2 : 1;
     for (int i = 0; i < S.nviews; i++)
-        gtk_gl_area_queue_render(GTK_GL_AREA(S.views[i].area));
+        if (!S.views[i].overlay || S.frameNo % ovDiv == 0)
+            gtk_gl_area_queue_render(GTK_GL_AREA(S.views[i].area));
     return G_SOURCE_CONTINUE;
 }
 
 static void restart_timer(void) {
     if (S.timer) g_source_remove(S.timer);
-    S.timer = g_timeout_add(1000 / CLAMP(S.fps, 10, 60), tick, NULL);
+    S.timer = g_timeout_add(1000 / CLAMP(S.curFps ? S.curFps : S.fps, 2, 60), tick, NULL);
+}
+
+// something to show: back to the full frame rate right away
+static void wake(void) {
+    S.idleT = 0.0f;
+    if (S.curFps != S.fps) { S.curFps = S.fps; restart_timer(); }
 }
 
 static void parse_wins(char **tok) {
+    float old[MAX_WINS * 4]; int oldn = S.nwins;
+    memcpy(old, S.wins, sizeof old);
     int n = MIN(atoi(tok[1] ? tok[1] : "0"), MAX_WINS);
     int k = 2;
     S.nwins = 0;
@@ -1181,6 +1259,7 @@ static void parse_wins(char **tok) {
         for (int j = 0; j < 4; j++) S.wins[i * 4 + j] = (float)g_ascii_strtod(tok[k + j], NULL);
         S.nwins++;
     }
+    if (oldn != S.nwins || memcmp(old, S.wins, sizeof old)) wake();   // a window moved: the overlay follows
 }
 
 static void parse_roofs(char **tok) {
@@ -1197,6 +1276,7 @@ static void parse_roofs(char **tok) {
             r = &S.roofs[S.nroofs++];
             memset(r, 0, sizeof *r);
             r->id = id;
+            wake();
         }
         r->gone = 0;
         r->x = (float)g_ascii_strtod(tok[k + 1], NULL);
@@ -1227,7 +1307,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         if (tok[6]) S.wind = CLAMP((float)g_ascii_strtod(tok[6], NULL), -1.0f, 1.0f);
         if (tok[6] && tok[7]) S.gust = CLAMP((float)g_ascii_strtod(tok[7], NULL), 0.0f, 1.0f);
         if (f != S.fps) {
-            S.fps = f; restart_timer();
+            S.fps = f; S.curFps = f; S.idleT = 0.0f; restart_timer();
             g_printerr("rainglass: rain=%.2f speed=%.2f fog=%.2f fps=%d wind=%.2f\n", S.rain, S.speed, S.fog, S.fps, S.wind);
         }
     } else if (tok[0] && !strcmp(tok[0], "PAUSE") && tok[1]) {
@@ -1236,6 +1316,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     } else if (tok[0] && !strcmp(tok[0], "FLASH") && tok[1]) {
         S.flash = 0.15f + 0.35f * CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
         S.flashT = 0.45f;
+        wake();
     } else if (tok[0] && !strcmp(tok[0], "STORM") && tok[1]) {
         int on = atoi(tok[1]) != 0;
         if (atoi(tok[1]) == 2) { S.cLead = tok[2] && tok[3] ? (float)g_ascii_strtod(tok[3], NULL) : S.W + 0.6f * S.H; S.cTrail = -1e6f; }   // test: front at px
@@ -1253,6 +1334,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.bolt[2] = 0.0f;
         S.bolt[3] = 0.5f + 0.5f * s;
         S.boltVis = (b > a && (tok[2] || frand() < 0.45f + 0.5f * s)) ? 1.0f : 0.0f;
+        wake();
         S.flash = 0.1f + 0.3f * s;
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "LIGHT") && g_strv_length(tok) >= 5) {

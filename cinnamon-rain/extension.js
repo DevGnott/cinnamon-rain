@@ -153,6 +153,7 @@ class Controller {
         // roof over the focused window (physics rain, "over all windows")
         this._roofed = new Set();   // MetaWindow stable sequence numbers
         this.settings.bind("roof-key", "roofKey", () => this._bindRoofKey());
+        this.settings.bind("roof-default", "roofDefault", () => this._roofed.clear());
         this._bindRoofKey();
 
         this._build();
@@ -593,7 +594,7 @@ class PhysicsRain {
 
     _sendWindows() {
         let ws = global.workspace_manager.get_active_workspace();
-        let wins = [], roofs = [], alive = new Set();
+        let wins = [], roofs = [], alive = new Set(), cand = [];
         for (let a of global.get_window_actors()) {
             let w = a.meta_window;
             if (!w || w.minimized || !w.located_on_workspace(ws))
@@ -604,10 +605,22 @@ class PhysicsRain {
             let id = w.get_stable_sequence();
             alive.add(id);
             wins.push(r);
-            // roof: switched on with the hotkey, or automatically in fullscreen
-            if (this._ctl._roofed.has(id) || w.is_fullscreen())
-                roofs.push(id + " " + r.x + " " + r.y + " " + r.width + " " + r.height);
+            // roof: on by default for normal windows (the hotkey switches it
+            // off and on per window), always in fullscreen
+            let def = this._ctl.roofDefault && w.get_window_type() === Meta.WindowType.NORMAL;
+            cand.push({ id, r, on: w.is_fullscreen() || (def !== this._ctl._roofed.has(id)), mine: this._ctl._roofed.has(id) });
         }
+        // The overlay is drawn over everything, so a default roof only goes on
+        // a window whose top and sides no window above it covers.
+        // ponytail: whole-window overlap test, not per-pixel clipping of roofs
+        let M = 20 * (global.ui_scale || 1);
+        cand.forEach((c, i) => {
+            if (!c.on) return;
+            let r = c.r, x0 = r.x - M, x1 = r.x + r.width + M, y0 = r.y - 3 * M, y1 = r.y + r.height;
+            let covered = cand.slice(i + 1).some(o => o.r.x < x1 && o.r.x + o.r.width > x0 && o.r.y < y1 && o.r.y + o.r.height > y0);
+            if (!covered || c.mine)
+                roofs.push(c.id + " " + r.x + " " + r.y + " " + r.width + " " + r.height);
+        });
         // forget roofs of windows that were closed
         for (let id of this._ctl._roofed)
             if (!alive.has(id) && !global.get_window_actors().some(a => a.meta_window && a.meta_window.get_stable_sequence() === id))

@@ -80,8 +80,10 @@ For sound, put recordings into `cinnamon-rain/sounds/`; see the
 - `rainsound.py` mixes the recordings and streams them to `pw-play`.
 - The effect pauses while a game runs fullscreen.
 
-Typical cost on an RTX 3080 with three 4K screens: about 50 W extra GPU power
-and 2 % CPU. Lower the frame rate in the settings to save more.
+Typical cost on an RTX 3080 with three 4K screens at the default 20 fps, over
+all windows: about 30-40 W extra GPU power in rain or a storm, and about 1 %
+CPU. When nothing moves (a dry pane) it idles at 4 fps. Above 20 fps the GPU
+clocks up and the cost grows a lot.
 
 ## License
 

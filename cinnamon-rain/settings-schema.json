@@ -46,10 +46,16 @@
     "default": 1.0,
     "description": "Rutsch-Geschwindigkeit"
   },
+  "roof-default": {
+    "type": "switch",
+    "default": true,
+    "description": "Dach über allen Fenstern (nur 'über allen Fenstern')",
+    "tooltip": "An: jedes Fenster bekommt ein Dach, die Taste nimmt es einem Fenster weg. Aus: nur Fenster, denen du mit der Taste eins gibst."
+  },
   "roof-key": {
     "type": "keybinding",
     "default": "<Super>u",
-    "description": "Dach über dem aktiven Fenster an/aus (nur 'über allen Fenstern')"
+    "description": "Dach über dem aktiven Fenster umschalten"
   },
   "fog": {
     "type": "scale",
@@ -65,8 +71,8 @@
     "max": 60,
     "step": 5,
     "units": "fps",
-    "default": 30,
-    "description": "Bildrate (weniger = weniger Last)"
+    "default": 20,
+    "description": "Bildrate (über 20 braucht deutlich mehr Strom)"
   },
   "pause-mode": {
     "type": "combobox",
