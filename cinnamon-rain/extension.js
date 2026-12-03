@@ -238,7 +238,7 @@ class Controller {
             w.dir = w.storm.dir;
         let mt = w.storm && now >= w.storm.rainAt ? 1 : 0;
         w.mix += Math.max(-2 / 90, Math.min(2 / 60, mt - w.mix));
-        if (w.storm && this.lightning && !this._boltId && now - w.storm.from > 75)
+        if (w.storm && this.lightning && !this._boltId)
             this._armBolt();
         let step = (changed && this.weather !== "random") || w.snap ? 1 : 2 / 90;
         w.snap = false;
@@ -283,19 +283,31 @@ class Controller {
 
     // Lightning at random moments while a storm is overhead; the thunder
     // follows after the time sound needs from where it struck.
+    // While the clouds are still coming it rumbles far away: rare, quiet,
+    // late; it grows closer until the storm is overhead.
+    _near() {
+        let w = this._wx, s = w.storm;
+        if (!s) return 0;
+        let now = GLib.get_monotonic_time() / 1e6;
+        let a = Math.max(0, Math.min(1, (now - s.from) / Math.max(1, s.rainAt - s.from)));
+        return Math.max(a * a, w.mix);
+    }
+
     _armBolt() {
-        let mean = 9 - 5 * this._wx.mix;
+        let near = this._near();
+        let mean = near < 1 ? 26 - 17 * near : 9 - 5 * this._wx.mix;
         let ms = Math.round(1000 * Math.min(40, -Math.log(1 - Math.random()) * mean + 1.5));
         this._boltId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._boltId = 0;
             if (!this._wx.storm || !this.lightning || !this.settings)
                 return GLib.SOURCE_REMOVE;
-            let strength = 0.35 + 0.65 * Math.random();
+            let near = this._near();
+            let strength = (0.35 + 0.65 * Math.random()) * (0.2 + 0.8 * near);
             if (this._effect && this._effect.bolt)
                 this._effect.bolt(strength);
             else
                 this.flash(strength);
-            let delay = 0.3 + (1 - strength) * 5 + Math.random();
+            let delay = 0.3 + (1 - strength) * 6 + Math.random() * (1 + 3 * (1 - near));
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.round(delay * 1000), () => {
                 this._thunderCount++;
                 this._thunderStrength = strength;

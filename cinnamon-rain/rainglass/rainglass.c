@@ -250,9 +250,13 @@ static const char *FS_FINAL =
     "  float u = cl.z > 0.0 ? p.x : res.x - p.x;\n"
     "  float ut = u - cl.w;\n"                                         // travels with the clouds
     "  float y = p.y / H;\n"
-    "  vec2 q = vec2(ut / H * 1.7, y * 4.2);\n"
-    "  float nf = (vn(vec2(y * 6.0, ut / H * 2.0)) - 0.5) * 0.22 * H + (fbm(q * 1.3 + 9.0) - 0.5) * 0.3 * H;\n"
-    "  float m = smoothstep(0.0, 0.3 * H, cl.x - u + nf) * smoothstep(0.0, 0.3 * H, u - cl.y + nf);\n"
+    "  const float K = 0.26;\n"                                      // how far down they reach (of the height)
+    "  float ys = y * (0.42 / K);\n"
+    "  vec2 q = vec2(ut / H * 1.7, ys * 4.2);\n"
+    // a billowed, rounded side edge: lumps of cloud, not a smear
+    "  float nf = (fbm(vec2(ut / H * 2.6, ys * 2.6) + 4.0) - 0.5) * 0.35 * H + (vn(vec2(ys * 5.0, ut / H)) - 0.5) * 0.12 * H;\n"
+    "  float m = clamp((cl.x - u + nf) / (0.7 * H), 0.0, 1.0) * clamp((u - cl.y + nf) / (0.7 * H), 0.0, 1.0);\n"
+    "  m = m * (2.0 - m);\n"
     // bolt below the cloud base (drawn first, the cloud hides where it starts)
     "  float age = bolt.z, s = bolt.w;\n"
     "  float fl = s * (step(age, 0.05) + 0.7 * step(0.09, age) * step(age, 0.13) + 0.5 * step(0.19, age) * step(age, 0.24) + 0.25 * exp(-age * 9.0));\n"
@@ -265,27 +269,29 @@ static const char *FS_FINAL =
     "    b += 0.55 * bline(p, xb, yb, yb + H * (0.12 + 0.15 * h1(vec2(bolt.y, 3.0))), bolt.y + 31.0, side * 0.45);\n"
     "    c += vec3(0.85, 0.88, 1.0) * b * fl * 1.6;\n"
     "  }\n"
-    "  if (m <= 0.001 || y > 0.6) return c * (1.0 - 0.3 * cover);\n"
+    "  if (m <= 0.001 || y > K * 1.7) return c * (1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)));\n"
     "  float back = smoothstep(0.0, 0.9 * H, cl.x - u) * smoothstep(0.0, 0.9 * H, u - cl.y);\n"
     "  vec2 w = vec2(fbm(q + vec2(0.0, t * 0.004)), fbm(q + vec2(5.2, 1.3) - vec2(t * 0.003, 0.0)));\n"
     "  float n = fbm(q + 1.8 * w);\n"                                   // warped: billows and torn bits
-    "  float th = m * (0.45 + 0.55 * back) * (0.55 + 0.6 * fbm(vec2(ut / H * 0.6, 3.0)));\n"
-    "  float d = th - y / 0.42 + 0.55 * (n - 0.5);\n"
-    "  d += 0.22 * (fbm(q * 3.2 + 2.0 * w) - 0.5) * (1.0 - smoothstep(0.0, 0.5, d));\n"   // torn, ragged underside
-    "  float a = smoothstep(0.0, 0.09, d);\n"
+    "  float th = m * (0.6 + 0.4 * back) * (0.6 + 0.55 * fbm(vec2(ut / H * 0.6, 3.0)));\n"
+    "  float d = th - y / K + 0.85 * (n - 0.5);\n"
+    // fine billows and torn bits wherever the cloud ends (below and at its front)
+    "  float fine = fbm(vec2(ut / H * 9.0, ys * 11.0) + 3.0 * w);\n"
+    "  d += 0.4 * (fine - 0.5) * (1.0 - smoothstep(0.0, 0.45, d)) - 0.25 * (1.0 - m);\n"   // torn, ragged underside
+    "  float a = smoothstep(0.0, 0.12, d) * (0.75 + 0.25 * smoothstep(0.0, 0.3, d));\n"
     "  float dens = smoothstep(0.0, 0.6, d);\n"
     // layered striations along the base, lumps hanging below it
-    "  float str = vn(vec2(ut / H * 0.8, y * 26.0 + 3.0 * w.x));\n"
-    "  float roll = fbm(vec2(ut / H * 0.45 + 0.4 * w.y, y * 7.0 - 0.6 * th));\n"         // broad rolls along the base
-    "  vec3 thin = vec3(0.56, 0.59, 0.64), deep = vec3(0.07, 0.08, 0.1);\n"
-    "  vec3 cc = mix(thin, deep, dens * (0.55 + 0.6 * roll)) * (0.5 + 1.0 * n) * (0.85 + 0.3 * str);\n"
-    "  cc *= 0.8 + 0.45 * smoothstep(0.35, 0.75, roll) * (1.0 - smoothstep(0.0, 0.45, y));\n"
+    "  float str = vn(vec2(ut / H * 0.8, ys * 26.0 + 3.0 * w.x));\n"
+    "  float roll = fbm(vec2(ut / H * 0.45 + 0.4 * w.y, ys * 7.0 - 0.6 * th));\n"         // broad rolls along the base
+    "  vec3 thin = vec3(0.4, 0.42, 0.47), deep = vec3(0.07, 0.08, 0.1);\n"
+    "  vec3 cc = mix(thin, deep, dens * (0.55 + 0.6 * roll)) * (0.6 + 0.8 * n) * (0.8 + 0.4 * fine) * (0.88 + 0.24 * str);\n"
+    "  cc *= 0.8 + 0.45 * smoothstep(0.35, 0.75, roll) * (1.0 - smoothstep(0.0, 0.45, ys));\n"
     "  cc += vec3(0.05, 0.05, 0.04) * (1.0 - dens) * smoothstep(0.4, 0.8, w.y);\n"      // a little light through thin parts
     // lightning inside: thin parts light up most
     "  float gx = (p.x - bolt.x) / (0.22 * H * (1.0 + h1(vec2(bolt.y, 1.0))));\n"
     "  float glow = fl * exp(-gx * gx) * (1.0 - 0.55 * dens) * (0.6 + 0.8 * n);\n"
-    "  cc += vec3(0.7, 0.75, 0.95) * glow * 1.3;\n"
-    "  c *= 1.0 - 0.3 * cover - 0.25 * m * (1.0 - smoothstep(0.0, 0.7, y));\n"     // gloom below them
+    "  cc = cc * (1.0 + 2.6 * glow * vec3(0.9, 0.95, 1.1)) + vec3(0.6, 0.65, 0.85) * glow * 0.18;\n"   // lit from inside: keeps its texture
+    "  c *= 1.0 - 0.3 * cover * (1.0 - 0.5 * smoothstep(0.0, 0.8, y)) - 0.25 * m * (1.0 - smoothstep(0.0, 0.5, y));\n"     // gloom below them
     "  return mix(c, cc, a);\n"
     "}\n"
     "vec3 scene(vec2 p, float lod){\n"
@@ -794,15 +800,24 @@ static void simulate(float dt) {
             // tapering body. Length, taper, curve and wobble differ per drop.
             // the bigger it is, the less it is a ball and the more a flowing streak
             float fl = smoothstep_f(4.0f * P, 9.0f * P, d->r) * d->stretch;
-            add_inst(S.big, &S.nbig, d->x, d->y, d->r * (1.0f - 0.3f * fl), d->stretch * (0.25f + 0.3f * s3), d->bend * 0.5f);
-            int nt = 2 + (int)(s2 * 3.0f) + (int)(fl * 3.0f);
-            float sp = d->r * (0.28f + 0.2f * s3) * (0.5f + d->stretch) * (1.0f + 0.5f * fl);
-            float cur = (s3 - 0.5f) * 0.5f;        // some trails curve a little
+            // Every drop its own build: head size and lean, how long the
+            // tail is, how fast it thins out, whether it ends in a thread.
+            // Bumps overlap closely so the tail is one body, never beads.
+            float s4 = fmodf(d->seed * 37.13f, 1.0f), s5 = fmodf(d->seed * 5.91f, 1.0f);
+            float hr = d->r * (0.82f + 0.3f * s4) * (1.0f - 0.3f * fl);
+            add_inst(S.big, &S.nbig, d->x + d->bend * d->r * 0.15f * (s5 - 0.5f), d->y, hr,
+                     d->stretch * (0.15f + 0.5f * s3), d->bend * (0.3f + 0.6f * s5));
+            float len = d->r * (0.3f + 2.0f * s3 * s3 + 2.5f * fl) * (0.35f + d->stretch);
+            float endR = 0.12f + 0.35f * s4 * s4;          // thread or stubby end
+            float pw = 0.5f + 1.6f * s2;                    // thins early or late
+            float side = (s5 - 0.5f) * 0.6f;                // tail drawn out to one side a little
+            int nt = (int)CLAMP(len / (d->r * 0.3f * (0.4f + endR)), 2.0f, 12.0f);
+            float sp = len / nt;
             for (int k = 1; k <= nt; k++) {
                 float f = (float)k / nt;
-                float rk = d->r * (0.78f - 0.5f * f) * (0.85f + 0.3f * fmodf(s2 * 7.7f + k * 0.29f, 1.0f));
-                add_inst(S.big, &S.nbig, d->x - (dr * 0.4f + cur * f) * sp * k + wob * f, d->y - sp * k,
-                         rk, d->stretch * 0.25f, d->bend);
+                float rk = hr * (0.85f - (0.85f - endR) * powf(f, pw)) * (0.92f + 0.16f * fmodf(s2 * 7.7f + k * 0.29f, 1.0f));
+                float ox = -(dr * 0.4f) * sp * k + (side + (s3 - 0.5f) * 0.5f * f) * sp * k * 0.5f + wob * f;
+                add_inst(S.big, &S.nbig, d->x + ox, d->y - sp * k, rk, d->stretch * 0.25f, d->bend);
             }
         } else {
             add_inst(S.big, &S.nbig, d->x, d->y, d->r, d->stretch, d->bend);
@@ -1177,7 +1192,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "STORM") && tok[1]) {
         int on = atoi(tok[1]) != 0;
-        if (atoi(tok[1]) == 2) { S.cLead = S.W + 0.6f * S.H; S.cTrail = -1e6f; }   // test: already there
+        if (atoi(tok[1]) == 2) { S.cLead = tok[2] && tok[3] ? (float)g_ascii_strtod(tok[3], NULL) : S.W + 0.6f * S.H; S.cTrail = -1e6f; }   // test: front at px
         int dir = tok[2] && atoi(tok[2]) < 0 ? -1 : 1;
         if (on && !S.storm && S.cLead <= -0.5f * S.H) S.cdir = dir;   // new clouds: from the wind's side
         S.storm = on;
@@ -1191,7 +1206,7 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.bolt[1] = floorf(frand() * 997.0f);
         S.bolt[2] = 0.0f;
         S.bolt[3] = 0.5f + 0.5f * s;
-        S.boltVis = (b > a && (tok[2] || frand() < 0.35f + 0.4f * s)) ? 1.0f : 0.0f;
+        S.boltVis = (b > a && (tok[2] || frand() < 0.45f + 0.5f * s)) ? 1.0f : 0.0f;
         S.flash = 0.1f + 0.3f * s;
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "WINS")) {

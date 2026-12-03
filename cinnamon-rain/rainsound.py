@@ -128,7 +128,13 @@ class Player:
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
         else:
             return
-        self.pending = (self.t + delay, random.choice(self.claps), 0.4 + 0.6 * strength, random.uniform(-0.5, 0.5))
+        clap = random.choice(self.claps)
+        if strength < 0.5:
+            # far away: muffled (the highs die out over distance) and quiet
+            k = int(8 + 120 * (0.5 - strength))
+            cs = np.cumsum(np.vstack([np.zeros((k, clap.shape[1]), clap.dtype), clap]), axis=0)
+            clap = ((cs[k:] - cs[:-k]) / k).astype(np.float32)
+        self.pending = (self.t + delay, clap, 0.1 + 0.9 * strength, random.uniform(-0.5, 0.5))
 
     def block(self):
         c = self.cfg
