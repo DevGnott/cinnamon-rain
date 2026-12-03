@@ -229,6 +229,55 @@ def thunder_clap(dist, rng, sec=12.0):
     return (x / (np.abs(x).max() + 1e-9) * (1.0 - 0.6 * dist)).astype(np.float32)
 
 
+def glass(x):
+    """Heard from inside behind a (double-glazed) window: the pane lets the
+    rumble through but swallows more the higher it gets (transmission loss
+    rises ~5-6 dB per octave above ~150 Hz)."""
+    n = x.shape[0]
+    f = np.maximum(np.fft.rfftfreq(n, 1 / SR), 1.0)
+    pts_f = [31, 100, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    pts_db = [2, 0, -3, -7, -13, -18, -20, -28, -40]
+    g = 10 ** (np.interp(np.log(f), np.log(pts_f), pts_db) / 20)
+    return np.fft.irfft(np.fft.rfft(x, axis=0) * g[:, None], n=n, axis=0)
+
+
+def far_away(x, km, rng):
+    """A near clap heard from km away: the air eats the highs (~5 dB/km at
+    1 kHz, rising ~f^1.3), the crack is gone, and the sound from the long,
+    zigzag channel arrives spread out over a second or two (longer rumble)."""
+    spread = int((0.6 + 0.25 * km) * SR)
+    n = x.shape[0] + spread
+    k = np.zeros(spread)
+    pos = rng.integers(0, spread, 40)
+    k[pos] = rng.exponential(1.0, 40) * np.exp(-pos / spread * 2.0)
+    k[0] = 1.0
+    y = np.stack([np.fft.irfft(np.fft.rfft(x[:, c], n) * np.fft.rfft(k, n), n) for c in (0, 1)], 1)
+    f = np.fft.rfftfreq(n, 1 / SR)
+    g = 10 ** (-(5.0 * km * (f / 1000.0) ** 1.3) / 20)
+    y = np.fft.irfft(np.fft.rfft(y, axis=0) * g[:, None], n=n, axis=0)
+    return y * np.linspace(1, 0, n)[:, None] ** 0.3
+
+
+def clap_pools(claps, rng):
+    """near / mid / far versions, all as heard behind the window. From
+    recordings (a near clap, outdoors) or, without any, synthesized."""
+    pools = {"near": [], "mid": [], "far": []}
+    for a in claps:
+        for speed in (0.88, 1.0, 1.12):              # bigger / smaller strikes
+            idx = np.arange(0, len(a) - 1, speed)
+            v = np.stack([np.interp(idx, np.arange(len(a)), a[:, c]) for c in (0, 1)], 1)
+            for name, km, lvl in (("near", 0, 1.0), ("mid", 2.5, 0.55), ("far", 7.0, 0.3)):
+                y = glass(far_away(v, km, rng) if km else v)
+                pools[name].append((y / (np.abs(y).max() + 1e-9) * lvl).astype(np.float32))
+    if not claps:
+        for i in range(6):
+            d = rng.uniform(0.03, 0.3) if i % 2 == 0 else rng.uniform(0.55, 0.9)
+            y = glass(thunder_clap(d, rng))
+            pools["near" if i % 2 == 0 else "far"].append((y / (np.abs(y).max() + 1e-9) * (1.0 if i % 2 == 0 else 0.4)).astype(np.float32))
+        pools["mid"] = pools["far"]
+    return pools
+
+
 class Player:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -241,15 +290,10 @@ class Player:
         # no recording for rain or patter: compute them live
         self.synth = RainSynth() if not ("rain" in self.loops and "patter" in self.loops) else None
         self.claps = [c for c in (decode(f) for f in files("thunder")) if c is not None]
-        # no recordings: synthesize a few near and far claps in the background
-        self.near, self.far = [], []
-        if not self.claps:
-            def make():
-                rng = np.random.default_rng()
-                for i in range(6):
-                    (self.near if i % 2 == 0 else self.far).append(
-                        thunder_clap(rng.uniform(0.03, 0.3) if i % 2 == 0 else rng.uniform(0.55, 0.9), rng))
-            threading.Thread(target=make, daemon=True).start()
+        # near/mid/far versions behind the window, built in the background
+        self.pools = None
+        threading.Thread(target=lambda: setattr(self, "pools", clap_pools(self.claps, np.random.default_rng())),
+                         daemon=True).start()
         log("loaded loops:", ", ".join(self.loops) or "none", "| synth:", "yes" if self.synth else "no",
             "| thunder claps:", len(self.claps))
         self.gain = {k: 0.0 for k in list(LOOPS) + ["fade"]}
@@ -271,7 +315,7 @@ class Player:
             self.next_strike = float("inf")
         elif self.next_strike is None or self.next_strike == float("inf"):
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
-        if paused or not th["on"] or not (self.claps or self.near):
+        if paused or not th["on"] or not self.pools:
             return
         if forced:
             strength = float(c.get("thunder_strength", 0.7))
@@ -283,18 +327,8 @@ class Player:
             self.next_strike = self.t + random.expovariate(1.0 / (8.0 + 112.0 * (1.0 - freq)))
         else:
             return
-        if not self.claps:
-            # synthesized: near ones crack, far ones only rumble (already muffled)
-            pool = self.near if strength >= 0.5 or not self.far else self.far
-            self.pending.append((self.t + delay, random.choice(pool), 1.8 * (0.1 + 0.9 * strength), random.uniform(-0.5, 0.5)))
-            return
-        clap = random.choice(self.claps)
-        if strength < 0.5:
-            # far away: muffled (the highs die out over distance) and quiet
-            k = int(8 + 120 * (0.5 - strength))
-            cs = np.cumsum(np.vstack([np.zeros((k, clap.shape[1]), clap.dtype), clap]), axis=0)
-            clap = ((cs[k:] - cs[:-k]) / k).astype(np.float32)
-        self.pending.append((self.t + delay, clap, 0.1 + 0.9 * strength, random.uniform(-0.5, 0.5)))
+        pool = self.pools["near" if strength >= 0.6 else "mid" if strength >= 0.3 else "far"]
+        self.pending.append((self.t + delay, random.choice(pool), 4.0 * (0.3 + 0.7 * strength), random.uniform(-0.5, 0.5)))
 
     def block(self):
         c = self.cfg
