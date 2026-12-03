@@ -94,6 +94,11 @@ class QuickDesklet extends Desklet.Desklet {
         });
         // anchor: in random weather, stay near my values (on) or wander freely (off)
         this._anchor = this._toggle(row, "find-location-symbolic", "Anker", () => this._write("weather-anchor", !this._v("weather-anchor")));
+        // time of day: follow the clock -> always day -> always night
+        this._day = this._toggle(row, "document-open-recent-symbolic", "Uhrzeit", () => {
+            let next = { auto: "day", day: "night", night: "auto" };
+            this._write("daylight-mode", next[this._v("daylight-mode")] || "day");
+        });
         this._set.add_child(row);
 
         this._strength = this._slider("Menge", () => "rain-strength");
@@ -356,6 +361,11 @@ class QuickDesklet extends Desklet.Desklet {
         mark(this._wx, wx !== "off");
         this._wx.ic.icon_name = { on: "weather-showers-symbolic", random: "weather-few-clouds-symbolic", off: "weather-clear-symbolic" }[wx];
         this._wx.lb.text = { on: "Immer", random: "Zufall", off: "Trocken" }[wx];
+
+        let dm = this._v("daylight-mode") || "auto";
+        mark(this._day, dm !== "auto");
+        this._day.ic.icon_name = { auto: "document-open-recent-symbolic", day: "weather-clear-symbolic", night: "weather-clear-night-symbolic" }[dm];
+        this._day.lb.text = { auto: "Uhrzeit", day: "Tag", night: "Nacht" }[dm];
 
         // only what applies to the current effect
         this._vol.row.visible = !!this._v("sound-on");

@@ -109,7 +109,7 @@ def shape(x, lo=None, hi=None, order=2, tilt=0.0):
 class RainSynth:
     """Rain on the window, computed live from the rain amount (0..1). Recipe the
     user approved by ear (2026-12-03):
-      drops   short noise bursts, no tone; rate 4 -> 2500/s and size grow with
+      drops   short noise bursts, no tone; rate 1 -> ~190/s and size grow with
               the amount, a small drop is high, a big one low; loudness comes
               only from how many and how big
       > 0.5   the patter's tempo is capped (flat from 0.75, past ~200 clicks/s
@@ -180,7 +180,9 @@ class RainSynth:
         ha = min(a, 0.5) + 0.1 * u * u * (3 - 2 * u)       # tempo cap
         pour = min(1.0, max(0.0, (a - 0.5) / 0.5))
         up = min(1.0, max(0.0, (a - 0.4) / 0.6)) ** 2
-        self._hits(self.pane, 4 * (2500 / 4) ** ha, 0.2, 0.3, ha, 0.7 * pour)
+        # indoors you only hear the drops that hit your own pane: few in light rain
+        # (~2/s drizzle, ~10/s light), and those are the bigger, lower ones
+        self._hits(self.pane, 6300 ** ha, 0.45, 0.3, ha, 0.7 * pour)
         self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, 0.7 * pour)
         patter = self.acc[:BLOCK].astype(np.float32)
         self.acc = np.roll(self.acc, -BLOCK, axis=0)

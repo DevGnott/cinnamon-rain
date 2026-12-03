@@ -115,7 +115,7 @@ class Controller {
         this.settings.bind("weather-wet", "weatherWet", null);
         this.settings.bind("weather-random", "weatherRandom", null);
         this.settings.bind("weather-anchor", "weatherAnchor", null);
-        this.settings.bind("daylight", "daylight", () => this._weatherTick(false));
+        this.settings.bind("daylight-mode", "daylightMode", () => this._weatherTick(false));
         this.settings.bind("latitude", "latitude", () => this._weatherTick(false));
         this.settings.bind("wind", "wind", () => { mine("wind"); live(); });
         this.settings.bind("wind-gusts", "windGusts", live);
@@ -346,7 +346,7 @@ class Controller {
     // over (it dries the pane), and sometimes a rainbow right after a shower.
     _sky(now) {
         let w = this._wx;
-        let h = this.daylight ? this._sunElev() : 35;
+        let h = { day: 35, night: -15 }[this.daylightMode] ?? this._sunElev();
         w.elev = h;
         let day = smooth(-7, 6, h);
         let rain = this.rainNow;
