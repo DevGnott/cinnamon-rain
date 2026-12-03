@@ -8,6 +8,7 @@ const Gio = imports.gi.Gio;
 const Util = imports.misc.util;
 const Main = imports.ui.main;
 const Clutter = imports.gi.Clutter;
+const Soup = imports.gi.Soup;
 
 const EXT = "cinnamon-rain";
 const STATUS = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
@@ -32,6 +33,10 @@ class QuickDesklet extends Desklet.Desklet {
         tbox.add_child(this._cond);
         tbox.add_child(this._sub);
         top.add_child(tbox);
+        let calBtn = new St.Button({ style_class: "mrq-gear", y_align: Clutter.ActorAlign.START,
+            child: new St.Icon({ icon_name: "x-office-calendar-symbolic", icon_size: 14 }) });
+        calBtn.connect("clicked", () => this._show("cal"));
+        top.add_child(calBtn);
         this._now.add_child(top);
 
         let stats = new St.BoxLayout({ style_class: "mrq-stats" });
@@ -66,14 +71,14 @@ class QuickDesklet extends Desklet.Desklet {
 
         let open = new St.Button({ style_class: "mrq-open", x_expand: true,
             child: new St.Label({ text: "Wetter einstellen  ›" }) });
-        open.connect("clicked", () => this._show(true));
+        open.connect("clicked", () => this._show("set"));
         this._now.add_child(open);
 
         // ---- page 2: weather settings
         this._set = new St.BoxLayout({ vertical: true, style_class: "mrq-page" });
         let header = new St.BoxLayout({ style_class: "mrq-header" });
         let back = new St.Button({ style_class: "mrq-gear", child: new St.Icon({ icon_name: "go-previous-symbolic", icon_size: 14 }) });
-        back.connect("clicked", () => this._show(false));
+        back.connect("clicked", () => this._show("now"));
         header.add_child(back);
         header.add_child(new St.Label({ text: "Wetter einstellen", style_class: "mrq-title", x_expand: true, y_align: Clutter.ActorAlign.CENTER }));
         this._hint = new St.Label({ text: "", style_class: "mrq-hint" });
@@ -117,9 +122,62 @@ class QuickDesklet extends Desklet.Desklet {
         this._thunder.connect("clicked", () => this._write("thunder-now", (this._v("thunder-now") || 0) + 1));
         this._set.add_child(this._thunder);
 
+        // ---- page 3: real 10-day forecast, hour by hour (open-meteo.com)
+        this._cal = new St.BoxLayout({ vertical: true, style_class: "mrq-page" });
+        let ch = new St.BoxLayout({ style_class: "mrq-header" });
+        let back2 = new St.Button({ style_class: "mrq-gear", child: new St.Icon({ icon_name: "go-previous-symbolic", icon_size: 14 }) });
+        back2.connect("clicked", () => this._show("now"));
+        ch.add_child(back2);
+        ch.add_child(new St.Label({ text: "10 Tage", style_class: "mrq-title", y_align: Clutter.ActorAlign.CENTER }));
+        this._calPlace = new St.Label({ text: "", style_class: "mrq-cal-place", x_expand: true, y_align: Clutter.ActorAlign.CENTER });
+        ch.add_child(this._calPlace);
+        let gear2 = new St.Button({ style_class: "mrq-gear", child: new St.Icon({ icon_name: "emblem-system-symbolic", icon_size: 14 }) });
+        gear2.connect("clicked", () => Util.spawnCommandLine("xlet-settings extension " + EXT));
+        ch.add_child(gear2);
+        this._cal.add_child(ch);
+
+        this._days = [];
+        for (let r = 0; r < 2; r++) {
+            let row = new St.BoxLayout({ style_class: "mrq-days" });
+            for (let i = 0; i < 5; i++) {
+                let idx = r * 5 + i;
+                let b = new St.BoxLayout({ vertical: true, style_class: "mrq-day-inner" });
+                let name = new St.Label({ text: "", style_class: "mrq-day-name" });
+                let ic = new St.Icon({ icon_name: "weather-few-clouds-symbolic", icon_size: 16 });
+                let temp = new St.Label({ text: "", style_class: "mrq-day-temp" });
+                b.add_child(name); b.add_child(ic); b.add_child(temp);
+                let btn = new St.Button({ style_class: "mrq-day", child: b, x_expand: true, x_fill: true });
+                btn.connect("clicked", () => { this._calDay = idx; this._renderCal(); });
+                row.add_child(btn);
+                this._days.push({ btn, name, ic, temp });
+            }
+            this._cal.add_child(row);
+        }
+        this._calMsg = new St.Label({ text: "", style_class: "mrq-sub" });
+        this._cal.add_child(this._calMsg);
+        this._hours = [];
+        let hbox = new St.BoxLayout({ vertical: true, style_class: "mrq-hours" });
+        for (let i = 0; i < 24; i++) {
+            let row = new St.BoxLayout({ style_class: "mrq-hour" });
+            let t = new St.Label({ text: ("0" + i).slice(-2), style_class: "mrq-hour-time", y_align: Clutter.ActorAlign.CENTER });
+            let ic = new St.Icon({ icon_name: "weather-few-clouds-symbolic", icon_size: 16 });
+            let temp = new St.Label({ text: "", style_class: "mrq-hour-temp", y_align: Clutter.ActorAlign.CENTER });
+            let rain = new St.Label({ text: "", style_class: "mrq-hour-rain", x_expand: true, y_align: Clutter.ActorAlign.CENTER });
+            let wind = new St.Label({ text: "", style_class: "mrq-hour-wind", y_align: Clutter.ActorAlign.CENTER });
+            for (let a of [t, ic, temp, rain, wind]) row.add_child(a);
+            hbox.add_child(row);
+            this._hours.push({ row, ic, temp, rain, wind });
+        }
+        this._hoursSv = new St.ScrollView({ style_class: "mrq-hours-scroll",
+            hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC });
+        this._hoursSv.add_actor(hbox);
+        this._cal.add_child(this._hoursSv);
+        this._calDay = 0;
+
         this._box.add_child(this._now);
         this._box.add_child(this._set);
-        this._show(false);
+        this._box.add_child(this._cal);
+        this._show("now");
 
         // live weather from the extension, every 2 s
         this._status();
@@ -139,9 +197,132 @@ class QuickDesklet extends Desklet.Desklet {
         }
     }
 
-    _show(settings) {
-        this._now.visible = !settings;
-        this._set.visible = settings;
+    _show(page) {
+        this._now.visible = page === "now";
+        this._set.visible = page === "set";
+        this._cal.visible = page === "cal";
+        if (page === "cal") {
+            this._calDay = 0;
+            this._forecast();
+        }
+    }
+
+    // ---- 10-day page: place from the settings -> open-meteo, cached 30 min
+    _forecast() {
+        let place = (this._v("forecast-place") || "").trim();
+        if (!place) {
+            this._calState("Ort in den Einstellungen (⚙) eintragen");
+            return;
+        }
+        let f = this._fcData;
+        if (f && f.place === place && Date.now() - f.at < 30 * 60e3) {
+            this._renderCal();
+            return;
+        }
+        if (this._loading === place)
+            return;
+        this._loading = place;
+        this._calState("Lade Vorhersage …");
+        let fail = text => { this._loading = null; this._calState(text); };
+        let geo = this._geo && this._geo.place === place ? this._geo : null;
+        let withGeo = g => {
+            this._geo = g;
+            this._get("https://api.open-meteo.com/v1/forecast?latitude=" + g.lat.toFixed(3) + "&longitude=" + g.lon.toFixed(3)
+                + "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day"
+                + "&forecast_days=10&timezone=auto", d => {
+                this._loading = null;
+                if (!d.hourly || !d.hourly.time || d.hourly.time.length < 240)
+                    return fail("Keine Vorhersage bekommen");
+                this._fcData = { place, at: Date.now(), name: g.name, h: d.hourly };
+                this._renderCal();
+            }, fail);
+        };
+        if (geo)
+            return withGeo(geo);
+        this._get("https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&name=" + encodeURIComponent(place), d => {
+            let r = d.results && d.results[0];
+            if (!r)
+                return fail("Ort nicht gefunden: " + place);
+            withGeo({ place, lat: r.latitude, lon: r.longitude, name: r.name });
+        }, fail);
+    }
+
+    _get(url, ok, fail) {
+        if (!this._soup)
+            this._soup = new Soup.Session({ timeout: 15, user_agent: "cinnamon-rain" });
+        let msg = Soup.Message.new("GET", url);
+        this._soup.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, null, (s, res) => {
+            let data;
+            try {
+                let bytes = s.send_and_read_finish(res);
+                if (msg.get_status() !== 200)
+                    throw new Error("HTTP " + msg.get_status());
+                data = JSON.parse(new TextDecoder().decode(bytes.get_data()));
+            } catch (e) {
+                return fail("Keine Verbindung zu open-meteo.com");
+            }
+            ok(data);
+        });
+    }
+
+    // message instead of the table (loading, no place, offline)
+    _calState(text) {
+        this._calMsg.text = text;
+        this._calMsg.visible = true;
+        this._hoursSv.visible = false;
+        for (let d of this._days) d.btn.visible = false;
+        this._calPlace.text = "";
+    }
+
+    _renderCal() {
+        let f = this._fcData, h = f.h;
+        this._calMsg.visible = false;
+        this._hoursSv.visible = true;
+        this._calPlace.text = f.name;
+        const WD = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
+        let num = x => String(x).replace(".", ",");
+        this._days.forEach((d, i) => {
+            let s = i * 24, temps = h.temperature_2m.slice(s, s + 24);
+            let date = new Date(h.time[s]);
+            d.btn.visible = true;
+            d.name.text = i === 0 ? "Heute" : WD[date.getDay()] + " " + date.getDate() + ".";
+            // the day's icon: the worst weather between 8 and 20 h
+            d.ic.icon_name = this._wmo(Math.max(...h.weather_code.slice(s + 8, s + 21)), 1);
+            d.temp.text = Math.round(Math.min(...temps)) + "° " + Math.round(Math.max(...temps)) + "°";
+            i === this._calDay ? d.btn.add_style_pseudo_class("checked") : d.btn.remove_style_pseudo_class("checked");
+        });
+        let nowH = new Date().getHours();
+        this._hours.forEach((r, i) => {
+            let k = this._calDay * 24 + i;
+            let mm = h.precipitation[k], p = h.precipitation_probability[k];
+            r.ic.icon_name = this._wmo(h.weather_code[k], h.is_day[k]);
+            r.temp.text = Math.round(h.temperature_2m[k]) + "°";
+            r.rain.text = mm >= 0.05 ? num(mm.toFixed(1)) + " mm · " + p + " %" : p >= 10 ? p + " %" : "–";
+            r.wind.text = Math.round(h.wind_speed_10m[k]) + " km/h";
+            this._calDay === 0 && i === nowH ? r.row.add_style_pseudo_class("checked") : r.row.remove_style_pseudo_class("checked");
+        });
+        // today: start at the current hour, other days at 6 h
+        let first = this._calDay === 0 ? Math.max(0, nowH - 1) : 6;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            try {
+                let adj = this._hoursSv.get_vscroll_bar().get_adjustment();
+                adj.set_value(adj.upper * first / 24);
+            } catch (e) {}
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // WMO weather code -> icon
+    _wmo(c, day) {
+        if (c >= 95) return "weather-storm-symbolic";
+        if ((c >= 71 && c <= 77) || c === 85 || c === 86) return "weather-snow-symbolic";
+        if (c >= 80) return "weather-showers-scattered-symbolic";
+        if (c >= 61) return "weather-showers-symbolic";
+        if (c >= 51) return "weather-showers-scattered-symbolic";
+        if (c >= 45) return "weather-fog-symbolic";
+        if (c === 3) return "weather-overcast-symbolic";
+        if (c >= 1) return day ? "weather-few-clouds-symbolic" : "weather-few-clouds-night-symbolic";
+        return day ? "weather-clear-symbolic" : "weather-clear-night-symbolic";
     }
 
     // ---- weather page
@@ -383,6 +564,8 @@ class QuickDesklet extends Desklet.Desklet {
 
         let loaded = Main.settingsManager.uuids[EXT];
         this._hint.text = loaded ? "" : "Erweiterung aus ";
+        if (this._cal.visible)   // the place may have changed in the settings
+            this._forecast();
         this._refreshing = false;
     }
 
@@ -406,6 +589,8 @@ class QuickDesklet extends Desklet.Desklet {
             if (this._timers[k])
                 GLib.source_remove(this._timers[k]);
         this._timers = {};
+        if (this._soup)
+            this._soup.abort();
     }
 }
 

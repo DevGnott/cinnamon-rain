@@ -62,6 +62,9 @@ it is real: the next spell is planned ahead). "Wetter einstellen" opens the
 controls: it switches the effect on and off, toggles sound, "over all
 windows" and the weather mode, and has sliders for amount, fog,
 volume and wind (middle = calm). The gear opens all settings.
+The calendar icon in the top right corner shows the real weather for the
+next 10 days, hour by hour, for the place set under "Ort für die
+10-Tage-Vorhersage" (data from [open-meteo.com](https://open-meteo.com)).
 
 `Super+U` toggles a roof over the focused window (only in "over all windows"
 mode; the key can be changed in the settings).

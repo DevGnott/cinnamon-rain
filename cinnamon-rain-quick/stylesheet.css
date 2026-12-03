@@ -80,3 +80,26 @@
     font-size: 9pt;
 }
 .mrq-open:hover { background-color: rgba(255, 255, 255, 0.13); color: #ffffff; }
+
+/* 10-day page */
+.mrq-cal-place { font-size: 8pt; color: #8f9aa6; text-align: right; }
+.mrq-days { spacing: 4px; }
+.mrq-day {
+    padding: 4px 0;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #c8d0d8;
+}
+.mrq-day:hover { background-color: rgba(255, 255, 255, 0.12); }
+.mrq-day:checked { background-color: rgba(0, 190, 140, 0.32); color: #ffffff; }
+.mrq-day-inner { spacing: 2px; }
+.mrq-day-name { font-size: 7.5pt; text-align: center; }
+.mrq-day-temp { font-size: 7.5pt; color: #9aa6b2; text-align: center; }
+.mrq-hours-scroll { height: 250px; }
+.mrq-hours { spacing: 1px; }
+.mrq-hour { spacing: 8px; padding: 3px 6px; border-radius: 6px; }
+.mrq-hour:checked { background-color: rgba(0, 190, 140, 0.22); }
+.mrq-hour-time { font-size: 8.5pt; width: 20px; color: #8f9aa6; }
+.mrq-hour-temp { font-size: 9pt; width: 30px; text-align: right; font-weight: bold; color: #e6eef6; }
+.mrq-hour-rain { font-size: 8pt; color: #7fb8e6; }
+.mrq-hour-wind { font-size: 8pt; width: 52px; text-align: right; color: #9aa6b2; }

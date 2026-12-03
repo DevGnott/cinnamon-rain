@@ -173,7 +173,11 @@
   "daylight-mode": {
     "type": "combobox",
     "default": "auto",
-    "options": { "Folgt der Uhrzeit": "auto", "Immer Tag": "day", "Immer Nacht": "night" },
+    "options": {
+      "Folgt der Uhrzeit": "auto",
+      "Immer Tag": "day",
+      "Immer Nacht": "night"
+    },
     "description": "Tageszeit (Licht draußen)",
     "tooltip": "Nachts wird es draußen dunkel und bläulich, bei tiefer Sonne warm. Nach dem Regen kommt tagsüber die Sonne heraus."
   },
@@ -186,6 +190,12 @@
     "units": "°",
     "description": "Breitengrad (für Sonnenauf- und -untergang)",
     "dependency": "daylight-mode=auto"
+  },
+  "forecast-place": {
+    "type": "entry",
+    "default": "",
+    "description": "Ort für die 10-Tage-Vorhersage",
+    "tooltip": "Stadt, z. B. Hamburg. Das Kalender-Symbol im Wetter-Desklet zeigt dafür die Vorhersage Stunde für Stunde (Daten von open-meteo.com)."
   },
   "header-sound": {
     "type": "header",
