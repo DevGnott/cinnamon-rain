@@ -118,6 +118,8 @@ static struct {
     Roof roofs[MAX_ROOFS]; int nroofs;
     float wins[MAX_WINS * 4]; int nwins;
     unsigned long xid[MAX_WINS]; int xw[MAX_WINS], xh[MAX_WINS];   // X window + client size per entry of wins
+    unsigned ovSig;                     // fingerprint of the overlay as last drawn
+    int skipViews;                      // debug: SKIP 1 = no overlay redraws, 2 = no desktop redraws
     int ambiOn, ambN;                   // ambilight: on, how many windows glow (max 2)
     float ambR[8], ambC[192], ambA[6], ambL[2];   // their rects, 4x8 edge colours, average, strength
     float wind, gust, windEff;   // -1..1 setting, gustiness 0..1, current wind with gusts
@@ -1501,6 +1503,27 @@ static void update_ambi(float dt) {
     }
 }
 
+// a fingerprint of everything the overlay shows: same value = same picture
+static unsigned fnv(unsigned h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    while (n--) h = (h ^ *b++) * 16777619u;
+    return h;
+}
+static unsigned overlay_sig(void) {
+    unsigned h = 2166136261u;
+    h = fnv(h, S.big, S.nbig * sizeof(Inst));
+    h = fnv(h, S.film, S.nfilm * sizeof(Inst));
+    h = fnv(h, &S.flashShown, sizeof S.flashShown);
+    h = fnv(h, S.wins, S.nwins * 4 * sizeof(float));
+    for (int i = 0; i < S.nroofs; i++) {
+        Roof *r = &S.roofs[i];
+        h = fnv(h, r, sizeof *r);
+        if (r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f)
+            h = fnv(h, &S.t, sizeof S.t);      // water running off it: moves every frame
+    }
+    return h;
+}
+
 static gboolean tick(gpointer d) {
     gint64 now = g_get_monotonic_time();
     float dt = S.lastUs ? (now - S.lastUs) / 1e6f : 0.016f;
@@ -1547,9 +1570,16 @@ static gboolean tick(gpointer d) {
     if (S.ambN > 0) want = MAX(want, 40);   // glowing video: the wall at 40 fps (the overlay stays at 20)
     if (want != S.curFps) { S.curFps = want; restart_timer(); }
     S.frameNo++;
-    int ovDiv = S.curFps > 20 ? 2 : 1;
+    // The overlay is what makes the desktop stutter: every redraw of it makes
+    // Cinnamon recomposite all windows under it, on the same thread that
+    // handles clicks (measured: ~6x the cost of the desktop layer). So it is
+    // redrawn at most ~10x/s, and only when something on it changed.
+    int ovDiv = MAX(1, (S.curFps + 5) / 10);
+    unsigned ovSig = overlay_sig();
+    int ovDraw = S.frameNo % ovDiv == 0 && ovSig != S.ovSig;
+    if (ovDraw) S.ovSig = ovSig;
     for (int i = 0; i < S.nviews; i++)
-        if (!S.views[i].overlay || S.frameNo % ovDiv == 0)
+        if (!(S.skipViews & (S.views[i].overlay ? 1 : 2)) && (!S.views[i].overlay || ovDraw))
             gtk_gl_area_queue_render(GTK_GL_AREA(S.views[i].area));
     return G_SOURCE_CONTINUE;
 }
@@ -1675,6 +1705,8 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         S.flashT = 0.45f;
     } else if (tok[0] && !strcmp(tok[0], "LIGHT") && g_strv_length(tok) >= 5) {
         for (int i = 0; i < 4; i++) S.light[i] = CLAMP((float)g_ascii_strtod(tok[i + 1], NULL), 0.0f, 1.0f);
+    } else if (tok[0] && !strcmp(tok[0], "SKIP") && tok[1]) {
+        S.skipViews = atoi(tok[1]);
     } else if (tok[0] && !strcmp(tok[0], "AMBI") && tok[1]) {
         S.ambiOn = atoi(tok[1]);
     } else if (tok[0] && !strcmp(tok[0], "XIDS")) {
