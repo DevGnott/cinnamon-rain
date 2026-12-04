@@ -258,7 +258,8 @@ class Wind:
             self.next = self.t + rng.exponential(mean)
         self.next = min(self.next, self.t + 3.0 * mean)   # weather got rougher
         if self.t >= self.next:
-            peak = (0.25 + 0.6 * rough) * rng.uniform(0.6, 1.0)
+            # gusts need wind: none while calm, full from ~30 km/h (user: heard one at 0 km/h)
+            peak = (0.25 + 0.6 * rough) * rng.uniform(0.6, 1.0) * min(1.0, wind / 0.4 + storm)
             self.gusts.append([self.t, peak, rng.uniform(1.5, 3.5), rng.uniform(0.3, 2.0), rng.uniform(3.0, 7.0)])
             self.next = self.t + rng.exponential(mean)
         gust = sum(self._gust(g) for g in self.gusts)

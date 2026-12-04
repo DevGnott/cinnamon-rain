@@ -32,7 +32,7 @@
   },
   "rain-strength": {
     "type": "scale",
-    "min": 0.05,
+    "min": 0,
     "max": 1.0,
     "step": 0.05,
     "default": 0.4,

@@ -167,6 +167,8 @@ class Controller {
     // A storm (w.mix 0..1, fading in and out) takes over: far more rain than
     // 100 %, strong wind from the storm's side, gusts, a fogged pane.
     get rainNow() {
+        if (this.rainStrength <= 0)
+            return 0;   // amount 0 = no rain at all, not even a drifting drizzle
         let base = this._drift("rain", this.rainStrength) * this._wx.level;
         return base + (STORM_RAIN - base) * this._wx.mix;
     }
@@ -262,7 +264,7 @@ class Controller {
         let step = (changed && this.weather !== "random") || w.snap ? 1 : w.cur && w.cur.cells ? 2 / 40 : 2 / 90;
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
-        this._wander("rain", this.rainStrength, this.weatherAnchor ? 0.05 : 0, 1, now);
+        this._wander("rain", this.rainStrength, 0, 1, now);
         this._wander("fog", this.fog, 0, 1, now, 0.08);
         this._wander("wind", this.wind, -1, 1, now);
         this._sky(now);
