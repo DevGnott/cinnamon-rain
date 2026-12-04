@@ -197,8 +197,11 @@ class RainSynth:
         pitch = 1.0 - 0.3 * hv * hv * (3 - 2 * hv)
         # indoors you only hear the drops that hit your own pane: few in light rain
         # (~2/s drizzle, ~10/s light), and those are the bigger, lower ones
-        self._hits(self.pane, 6300 ** ha, 0.45, 0.3 * (1 - 0.3 * (1 - pitch)), ha, film, pitch)   # same loudness
-        self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, film)
+        # dry (0 %, e.g. only wind playing): no drops at all; the rates above
+        # never reach 0 on their own (6300**0 = 1 drop/s)
+        dry = min(1.0, a / 0.015)
+        self._hits(self.pane, dry * 6300 ** ha, 0.45, 0.3 * (1 - 0.3 * (1 - pitch)), ha, film, pitch)   # same loudness
+        self._hits(self.sill, dry * 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, film)
         patter = self.acc[:BLOCK].astype(np.float32)
         self.acc = np.roll(self.acc, -BLOCK, axis=0)
         self.acc[-BLOCK:] = 0
