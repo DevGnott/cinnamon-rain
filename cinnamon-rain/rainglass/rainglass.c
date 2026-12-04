@@ -137,7 +137,7 @@ static struct {
 
 static float frand(void) { return (float)rand() / (float)RAND_MAX; }
 
-#define ROOF_H  (9.0f * S.px)
+#define ROOF_H  (4.5f * S.px)   // keep in step with RH in FS_OVER
 #define ROOF_OV (8.0f * S.px)
 
 static float roof_top(const Roof *r) { return r->y - ROOF_H; }
@@ -504,7 +504,7 @@ static const char *FS_OVER =
     "  bool show = false;\n"
     "  for (int i = 0; i < 16; i++) if (i < nwins) { vec4 w = wins[i]; if (p.x >= w.x && p.y >= w.y && p.x < w.x + w.z && p.y < w.y + w.w) show = true; }\n"
     "  vec4 acc = vec4(0.0);\n"
-    "  float RH = 9.0 * px, OV = 8.0 * px;\n"
+    "  float RH = 4.5 * px, OV = 8.0 * px;\n"   // RH = ROOF_H
     "  for (int i = 0; i < 16; i++) {\n"
     "    if (i >= nroofs) break;\n"
     "    vec4 w = roofs[i]; float a = roofA[i];\n"
