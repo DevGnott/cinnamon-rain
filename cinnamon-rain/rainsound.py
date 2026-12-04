@@ -262,10 +262,11 @@ class Wind:
         # the shower's gust front (the extension's, it moves the drops too)
         self.front += (float(c.get("gust_front", 0.0)) - self.front) * (1 - np.exp(-dt / 1.5))
         gust = min(1.0, gust + 0.8 * self.front)
-        # base: barely there, breathing over half a minute or so
+        # base: breathing over half a minute or so; next to nothing while the
+        # wind is calm (user: still audible), grows with the wind setting
         self.breath += (0.5 - self.breath) * dt / 25.0 + rng.normal(0, 0.12) * np.sqrt(dt / 25.0)
         self.breath = min(1.0, max(0.0, self.breath))
-        base = (0.06 + 0.14 * wind + 0.08 * storm) * (0.6 + 0.8 * self.breath)
+        base = (0.2 * wind * wind + 0.08 * storm) * (0.6 + 0.8 * self.breath)
         lv = base + gust
         l0 = lv if self.level is None else self.level
         self.level = lv
