@@ -4,5 +4,6 @@
   "description": "Schnelleinstellungen für „Regen am Fenster“",
   "max-instances": 1,
   "prevent-decorations": true,
+  "version": "0.1.0",
   "url": "https://github.com/DevGnott/cinnamon-rain"
 }

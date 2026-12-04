@@ -260,7 +260,7 @@
   },
   "sound-wind": {
     "type": "switch",
-    "default": false,
+    "default": true,
     "description": "Wind"
   },
   "sound-wind-volume": {

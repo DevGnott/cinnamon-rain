@@ -9,5 +9,6 @@
     "6.6"
   ],
   "max-instances": 1,
+  "version": "0.1.0",
   "url": "https://github.com/DevGnott/cinnamon-rain"
 }

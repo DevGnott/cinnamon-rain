@@ -30,20 +30,20 @@ a small quick-settings desklet.
 - **Wind** from either side, with gusts: slants the falling rain and pushes
   sliding drops sideways.
 - **Ambilight**: a window playing video lights up the wallpaper around it in the colours at the picture's edges; raindrops and fog catch the light.
-- **Rain sound** computed live from the weather: single drops in light rain, a dull rush in a downpour. Your own recordings can replace it.
+- **Sound** computed live from the weather: single drops in light rain, a dull rush in a downpour, wind that swells with the gusts. Thunder needs your own recordings; they can replace the other layers too.
 
 The settings and the desklet are in German.
 
 ## Requirements
 
-- Cinnamon 6.x on X11
-- To build the renderer: `gcc`, `pkg-config`, `libgtk-3-dev`, `libepoxy-dev`
+- Cinnamon 6.x on X11 (the Wayland session is not supported: the renderer draws into X11 windows)
+- To build the renderer: `gcc`, `pkg-config`, `libgtk-3-dev`, `libepoxy-dev`, `libxrender-dev`
 - For sound (optional): `python3`, `python3-numpy`, `ffmpeg`, PipeWire (`pw-play`)
 
 ## Install
 
 ```bash
-sudo apt install gcc pkg-config libgtk-3-dev libepoxy-dev
+sudo apt install gcc pkg-config libgtk-3-dev libepoxy-dev libxrender-dev
 git clone https://github.com/DevGnott/cinnamon-rain.git
 cd cinnamon-rain
 sh cinnamon-rain/rainglass/build.sh
@@ -69,8 +69,8 @@ next 10 days, hour by hour, for the place set under "Ort für die
 `Super+U` toggles a roof over the focused window (only in "over all windows"
 mode; the key can be changed in the settings).
 
-Rain and patter sound are computed live, no files needed. To use recordings
-instead, or for wind and thunder, put them into `cinnamon-rain/sounds/`; see the
+Rain, patter and wind are computed live, no files needed. For thunder, or to
+use recordings instead, put them into `cinnamon-rain/sounds/`; see the
 [README there](cinnamon-rain/sounds/README.md).
 
 ## How it works
@@ -86,10 +86,18 @@ instead, or for wind and thunder, put them into `cinnamon-rain/sounds/`; see the
 - `rainsound.py` computes the rain sound (or mixes recordings) and streams it to `pw-play`.
 - The effect pauses while a game runs fullscreen.
 
-Typical cost on an RTX 3080 with three 4K screens at the default 20 fps, over
-all windows: about 30-40 W extra GPU power in rain or a storm, and about 1 %
-CPU. When nothing moves (a dry pane) it idles at 4 fps. Above 20 fps the GPU
-clocks up and the cost grows a lot.
+## Power use
+
+This is not a light effect: it re-renders the whole desktop with real drops
+many times a second. Measured on an RTX 3080 with a 1080p + 4K + 1080p setup
+(an 11520x2160 X screen), at the default 20 fps:
+
+- **Rain or a storm:** about 30-40 W extra GPU power, about 1 % CPU
+- **Dry pane, nothing moving:** it drops to 4 fps and costs little
+- **Fullscreen game:** the effect pauses
+- **Above 20 fps** the GPU clocks up and the cost grows a lot
+
+On a laptop on battery, switch it off or set the weather to "Aus" (the pane dries and it idles).
 
 ## License
 

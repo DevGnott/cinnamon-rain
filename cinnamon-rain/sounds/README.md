@@ -12,6 +12,6 @@ prefix decides the layer:
 | `thunder…`  | thunder claps                  | one-shot       |
 
 Several files per layer are fine; one is picked at random. Without files,
-rain and patter are computed live from the weather; the other layers stay
-silent. Recordings are not part of the repository; use ones you
+rain, patter and wind are computed live from the weather; drips and thunder
+stay silent. Recordings are not part of the repository; use ones you
 are allowed to use (for example CC0 recordings).
