@@ -196,7 +196,7 @@ static const char *VS_BUMP =
 static const char *FS_BUMP =
     "#version 330 core\n"
     "in vec2 local; in float vs; in float vb;\n"
-    "uniform float mode, amp;\n"
+    "uniform float mode, amp, film;\n"   // film 1: also into g, so shading knows the thin streams
     "out vec4 o;\n"
     "void main(){\n"
     "  float s = vs;\n"
@@ -206,7 +206,8 @@ static const char *FS_BUMP =
     "  float q = xs * xs + vy * vy;\n"
     "  if (mode > 0.5) { if (q > 0.85) discard; o = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
     "  if (q >= 1.0) discard;\n"
-    "  o = vec4(amp * pow(1.0 - q, 1.5), 0.0, 0.0, 0.0);\n"
+    "  float v = amp * pow(1.0 - q, 1.5);\n"
+    "  o = vec4(v, film * v, 0.0, 0.0);\n"
     "}\n";
 
 static const char *FS_COPY =
@@ -430,6 +431,7 @@ static const char *FS_FINAL =
     "  vec2 g = vec2(hx, hy);\n"                                        // gradient, y down
     "  float thr = 0.25;\n"
     "  float water = smoothstep(thr, thr + 0.05, h);\n"
+    "  float fs = clamp(hc.g / max(h, 1e-4), 0.0, 1.0);\n"         // share of thin stream film: drawn flatter, no dark rim
     "  float clear = clamp(hc.a, 0.0, 1.0);\n"
     "  float f = fog * (1.0 - 0.85 * clear);\n"
     // blur doubles with every mip level and the first ones barely show:
@@ -447,10 +449,10 @@ static const char *FS_FINAL =
     // side is flat glass); each drop is a lens showing the outside sharp and
     // upside down, with a dark rim where light is reflected away inside it,
     // and light from the sky above gathering towards its lower edge.
-    "    vec2 off = -n * px * (10.0 + 36.0 * edge) - g * px * 30.0;\n"
+    "    vec2 off = (-n * px * (10.0 + 36.0 * edge) - g * px * 30.0) * (1.0 - 0.7 * fs);\n"
     "    vec3 inside = scene(p + off, 0.0);\n"
     "    inside = mix(vec3(dot(inside, vec3(0.3, 0.59, 0.11))), inside, 1.15) * 1.12;\n"
-    "    inside *= 1.0 - 0.6 * smoothstep(0.78, 1.0, edge);\n"
+    "    inside *= 1.0 - 0.6 * (1.0 - 0.85 * fs) * smoothstep(0.78, 1.0, edge);\n"
     "    inside += vec3(0.75, 0.8, 0.88) * 0.12 * smoothstep(0.3, 0.75, edge) * (1.0 - smoothstep(0.85, 1.0, edge)) * clamp(n.y, 0.0, 1.0);\n"
     // sunshine: a small bright glint on the sun's side of every drop
     "    inside += vec3(1.0, 0.96, 0.86) * light.z * light.x * 0.9 * pow(max(dot(n, vec2(-0.55, -0.83)), 0.0), 6.0) * smoothstep(0.55, 0.9, edge);\n"
@@ -612,7 +614,8 @@ static const char *FS_OVER =
     "  }\n"
     "  if (show) {\n"
     "    vec2 uvH = gl_FragCoord.xy / res;\n"
-    "    float h = max(texture(texH, uvH).r, 0.0);\n"
+    "    vec4 hc = texture(texH, uvH);\n"
+    "    float h = max(hc.r, 0.0), fs = clamp(hc.g / max(h, 1e-4), 0.0, 1.0);\n"
     "    vec2 e = 1.0 / vec2(textureSize(texH, 0));\n"
     "    float hx = max(texture(texH, uvH + vec2(e.x, 0.0)).r, 0.0) - max(texture(texH, uvH - vec2(e.x, 0.0)).r, 0.0);\n"
     "    float hy = max(texture(texH, uvH - vec2(0.0, e.y)).r, 0.0) - max(texture(texH, uvH + vec2(0.0, e.y)).r, 0.0);\n"
@@ -623,7 +626,7 @@ static const char *FS_OVER =
     "      vec2 n = normalize(vec2(hx, hy) + 1e-6) * edge;\n"
     "      float rim = smoothstep(0.72, 1.0, edge);\n"
     "      float caus = smoothstep(0.3, 0.75, edge) * (1.0 - smoothstep(0.85, 1.0, edge)) * clamp(n.y, 0.0, 1.0);\n"
-    "      over(acc, vec3(0.03, 0.04, 0.06), water * (0.10 + 0.55 * rim));\n"
+    "      over(acc, vec3(0.03, 0.04, 0.06), water * (0.10 + 0.55 * rim) * (1.0 - 0.8 * fs));\n"
     "      over(acc, vec3(0.85, 0.9, 0.97), water * 0.35 * caus);\n"
     "    }\n"
     "  }\n"
@@ -1149,6 +1152,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         if (fresh) {
             glUseProgram(v->progBump);
             glUniform1f(glGetUniformLocation(v->progBump, "amp"), 1.0f);
+            glUniform1f(glGetUniformLocation(v->progBump, "film"), 0.0f);
             glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
             glBlendEquation(GL_FUNC_ADD);
             glBlendFunc(GL_ONE, GL_ONE);
@@ -1178,10 +1182,12 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     glUseProgram(v->progBump);
     glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
     glUniform1f(glGetUniformLocation(v->progBump, "amp"), 1.0f);
+    glUniform1f(glGetUniformLocation(v->progBump, "film"), 0.0f);
     draw_insts(v, S.big, S.nbig);
     // a stream is a thin film, not a row of drops: low and wide, so it
     // doesn't bulge like jelly
     glUniform1f(glGetUniformLocation(v->progBump, "amp"), 0.35f);
+    glUniform1f(glGetUniformLocation(v->progBump, "film"), 1.0f);
     draw_insts(v, S.film, S.nfilm);
     glDisable(GL_BLEND);
 

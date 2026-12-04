@@ -341,13 +341,30 @@ def clap_pools(claps, rng):
     """near / mid / far versions, all as heard behind the window. From
     recordings (a near clap, outdoors) or, without any, synthesized."""
     pools = {"near": [], "mid": [], "far": []}
+
+    def resample(a, speed):
+        idx = np.arange(0, len(a) - 1, speed)
+        return np.stack([np.interp(idx, np.arange(len(a)), a[:, c]) for c in (0, 1)], 1)
     for a in claps:
-        for speed in (0.88, 1.0, 1.12):              # bigger / smaller strikes
-            idx = np.arange(0, len(a) - 1, speed)
-            v = np.stack([np.interp(idx, np.arange(len(a)), a[:, c]) for c in (0, 1)], 1)
+        # Every strike its own: one recording becomes 8 strikes. Slower = a
+        # bigger, deeper one; some get a second roll from further along the
+        # channel (only its rumble, the crack is not doubled); more or less
+        # low rumble. The character of the recording stays.
+        for speed in np.linspace(0.84, 1.16, 8):
+            v = resample(a, speed * rng.uniform(0.98, 1.02))
+            if rng.random() < 0.6:
+                d = int(rng.uniform(0.5, 2.5) * SR)
+                w = shape(resample(a, speed * rng.uniform(0.9, 1.1)), None, 400) * rng.uniform(0.25, 0.55)
+                y = np.zeros((max(len(v), d + len(w)), 2))
+                y[:len(v)] += v
+                y[d:d + len(w)] += w
+                v = y
+            v = v + rng.uniform(-0.3, 0.3) * shape(v, None, 200)
             for name, km, lvl in (("near", 0, 1.0), ("mid", 2.5, 0.55), ("far", 7.0, 0.3)):
                 y = glass(far_away(v, km, rng) if km else v)
-                pools[name].append((y / (np.abs(y).max() + 1e-9) * lvl).astype(np.float32))
+                pools[name].append((speed, (y / (np.abs(y).max() + 1e-9) * lvl).astype(np.float32)))
+    for name in pools:   # biggest (slowest) first: right overhead uses the first third
+        pools[name] = [y for _, y in sorted(pools[name], key=lambda e: e[0])]
     if not claps:
         for i in range(6):
             d = rng.uniform(0.03, 0.3) if i % 2 == 0 else rng.uniform(0.55, 0.9)
@@ -426,7 +443,7 @@ class Player:
             return
         pool = self.pools["near" if km < 1.5 else "mid" if km < 4.5 else "far"]
         if km < 0.7:
-            pool = pool[0::3]     # right overhead: only the biggest version (0.88 speed)
+            pool = pool[:max(1, len(pool) // 3)]     # right overhead: only the biggest strikes
         clap, onset = random.choice(pool)
         # start so that the clap's onset lands on its moment (or now, if late)
         self.pending.append((max(self.t, start - onset / SR), clap, 4.0 * (0.3 + 0.7 * strength), random.uniform(-0.5, 0.5)))
