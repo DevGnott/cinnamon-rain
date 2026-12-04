@@ -1572,9 +1572,9 @@ static gboolean tick(gpointer d) {
     S.frameNo++;
     // The overlay is what makes the desktop stutter: every redraw of it makes
     // Cinnamon recomposite all windows under it, on the same thread that
-    // handles clicks (measured: ~6x the cost of the desktop layer). So it is
-    // redrawn at most ~10x/s, and only when something on it changed.
-    int ovDiv = MAX(1, (S.curFps + 5) / 10);
+    // handles clicks. So it is only redrawn when something on it changed
+    // (above 20 fps every second frame, as before).
+    int ovDiv = S.curFps > 20 ? 2 : 1;
     unsigned ovSig = overlay_sig();
     int ovDraw = S.frameNo % ovDiv == 0 && ovSig != S.ovSig;
     if (ovDraw) S.ovSig = ovSig;
