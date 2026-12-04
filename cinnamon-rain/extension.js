@@ -598,12 +598,32 @@ class PhysicsRain {
         this._in = this._proc.get_stdin_pipe();
         this.updateParams();
         this.onFullscreenChanged();
+        // keep the rain under nemo's icon windows: the renderer's own lower
+        // request is ignored by the WM while another app has focus, so a
+        // restart left it over the icons until a click on the desktop
+        this._restackId = global.display.connect("restacked", () => {
+            if (!this._lowLater)
+                this._lowLater = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    this._lowLater = 0;
+                    this._keepLow();
+                    return GLib.SOURCE_REMOVE;
+                });
+        });
         // over all windows: tell it where windows and roofs are, a few times a second
         if (this._above)
             this._winTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
                 this._sendWindows();
                 return GLib.SOURCE_CONTINUE;
             });
+    }
+
+    _keepLow() {
+        let desk = global.get_window_actors().map(a => a.meta_window)
+            .filter(w => w && w.get_window_type() === Meta.WindowType.DESKTOP);
+        desk = global.display.sort_windows_by_stacking(desk);
+        let rain = desk.find(w => /rainglass/i.test(w.get_wm_class() || ""));
+        if (rain && desk[0] !== rain)
+            rain.lower();
     }
 
     _sendWindows() {
@@ -653,6 +673,11 @@ class PhysicsRain {
     }
 
     destroy() {
+        if (this._restackId)
+            global.display.disconnect(this._restackId);
+        if (this._lowLater)
+            GLib.source_remove(this._lowLater);
+        this._restackId = this._lowLater = 0;
         if (this._winTimer)
             GLib.source_remove(this._winTimer);
         this._winTimer = 0;
