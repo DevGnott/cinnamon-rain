@@ -869,6 +869,8 @@ class SoundEngine {
             thunder_strength: c._thunderStrength || 0.7,
             thunder_km: c._thunderKm || 2,
             thunder_at: c._thunderAt || 0,
+            // the wind sound follows the weather: its gusts, the shower's gust front, storms
+            wind_now: c.windNow, gusts: c.gustsNow, gust_front: c._wx.gust || 0, storm: c._wx.mix || 0,
         };
         try {
             GLib.file_set_contents(this._cfgPath, JSON.stringify(cfg));  // atomic

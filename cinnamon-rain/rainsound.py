@@ -42,6 +42,7 @@ DEFAULTS = {
     "drips": {"on": True, "volume": 0.4}, "wind": {"on": False, "volume": 0.4},
     "thunder": {"on": True, "volume": 0.8, "frequency": 0.3},
     "thunder_now": 0,
+    "wind_now": 0.0, "gusts": 0.0, "gust_front": 0.0, "storm": 0.0,
 }
 
 
@@ -137,11 +138,14 @@ class RainSynth:
             return e / (e.std() + 1e-9)
         # same raw (unnormalized) levels as the approved prototype
         wash = noise(250, 3000, -3) * np.clip(1 + 0.15 * env(15, 80), 0.3, 2)[:, None]
-        roar = noise(50, 800, -4) * np.clip(1 + 0.3 * env(0.05, 0.4), 0.4, 1.6)[:, None]
+        # steady: its swelling comes from the wind's gusts (a slow wobble of its
+        # own came in audible, regular waves)
+        roar = noise(50, 800, -4)
         wob = env(3, 14) ** 2
         run = noise(250, 1100, 0) * (wob / wob.mean())[:, None]
         self.washL = shape(0.2 * wash, 50, 6500).astype(np.float32)
-        self.lowL = shape(0.25 * roar + 0.06 * run, 50, 6500).astype(np.float32)
+        self.roarL = shape(0.25 * roar, 50, 6500).astype(np.float32)
+        self.runL = shape(0.06 * run, 50, 6500).astype(np.float32)
         self.pos = 0
         self.amt = None
 
@@ -174,8 +178,8 @@ class RainSynth:
             self.acc[i:i + len(k), 0] += k * amp * np.sqrt(1 - pan)
             self.acc[i:i + len(k), 1] += k * amp * np.sqrt(pan)
 
-    def block(self, amt):
-        """-> (patter, wash) for the next BLOCK samples."""
+    def block(self, amt, gust=0.0):
+        """-> (patter, wash) for the next BLOCK samples; gust 0..1 swells the roar."""
         amt = min(1.0, max(0.0, amt))
         self.amt = amt if self.amt is None else self.amt + (amt - self.amt) * (1 - np.exp(-BLOCK / SR / 2.0))
         a = self.amt
@@ -196,8 +200,81 @@ class RainSynth:
         self.acc[-BLOCK:] = 0
         idx = (self.pos + np.arange(BLOCK)) % self.LOOP
         self.pos = (self.pos + BLOCK) % self.LOOP
-        wash = self.washL[idx] * (pour * pour) + self.lowL[idx] * up
+        wash = self.washL[idx] * (pour * pour) + (self.roarL[idx] * (0.9 + 0.4 * gust) + self.runL[idx]) * up
         return patter * self.GAIN, wash * self.GAIN
+
+
+class Wind:
+    """Wind outside the window. Mostly a quiet, slowly breathing whoosh you
+    hardly notice; now and then a gust swells and fades over a few seconds.
+    Gusts come at random times, more often the rougher the weather (rain,
+    wind setting, storm), and a passing shower's gust front swells it too."""
+    LOOP = 30 * SR
+
+    def __init__(self, rng):
+        self.rng = rng
+        n = self.LOOP
+
+        def band(lo, hi, tilt):
+            x = shape(rng.standard_normal((n, 2)), lo, hi, tilt=tilt)
+            return (x / (x.std() + 1e-9)).astype(np.float32)
+        self.low = band(60, 450, -3)      # the body of it
+        self.high = band(250, 1400, -2)   # strong gusts get brighter
+        self.pos = 0
+        self.t = 0.0
+        self.breath = 0.5                 # slow random drift of the base
+        self.gusts = []                   # [start, peak, attack, hold, decay]
+        self.next = None
+        self.front = 0.0
+        self.level = None
+
+    def _gust(self, g):
+        t0, peak, a, h, d = g
+        x = self.t - t0
+        if x < 0:
+            return 0.0
+        if x < a:
+            return peak * 0.5 * (1 - np.cos(np.pi * x / a))
+        if x < a + h:
+            return peak
+        if x < a + h + d:
+            return peak * 0.5 * (1 + np.cos(np.pi * (x - a - h) / d))
+        return 0.0
+
+    def block(self, c):
+        """-> (signal, gust 0..1) for the next BLOCK samples."""
+        rng, dt = self.rng, BLOCK / SR
+        wind = min(1.0, abs(float(c.get("wind_now", 0.0))))
+        storm = min(1.0, max(0.0, float(c.get("storm", 0.0))))
+        rough = min(1.0, 0.35 * min(1.0, float(c.get("intensity", 0.0))) + 0.45 * wind
+                    + 0.3 * float(c.get("gusts", 0.0)) + 0.5 * storm)
+        # calm: a gust every ~3 min; rough weather / storm: every ~15 s
+        mean = 180.0 / (1.0 + 11.0 * rough * rough)
+        if self.next is None:
+            self.next = self.t + rng.exponential(mean)
+        self.next = min(self.next, self.t + 3.0 * mean)   # weather got rougher
+        if self.t >= self.next:
+            peak = (0.25 + 0.6 * rough) * rng.uniform(0.6, 1.0)
+            self.gusts.append([self.t, peak, rng.uniform(1.5, 3.5), rng.uniform(0.3, 2.0), rng.uniform(3.0, 7.0)])
+            self.next = self.t + rng.exponential(mean)
+        gust = sum(self._gust(g) for g in self.gusts)
+        self.gusts = [g for g in self.gusts if self.t - g[0] < g[2] + g[3] + g[4]]
+        # the shower's gust front (the extension's, it moves the drops too)
+        self.front += (float(c.get("gust_front", 0.0)) - self.front) * (1 - np.exp(-dt / 1.5))
+        gust = min(1.0, gust + 0.8 * self.front)
+        # base: barely there, breathing over half a minute or so
+        self.breath += (0.5 - self.breath) * dt / 25.0 + rng.normal(0, 0.12) * np.sqrt(dt / 25.0)
+        self.breath = min(1.0, max(0.0, self.breath))
+        base = (0.06 + 0.14 * wind + 0.08 * storm) * (0.6 + 0.8 * self.breath)
+        lv = base + gust
+        l0 = lv if self.level is None else self.level
+        self.level = lv
+        ramp = np.linspace(l0, lv, BLOCK, dtype=np.float32)[:, None]
+        idx = (self.pos + np.arange(BLOCK)) % self.LOOP
+        self.pos = (self.pos + BLOCK) % self.LOOP
+        self.t += dt
+        sig = self.low[idx] * ramp + self.high[idx] * (0.6 * ramp * ramp)
+        return sig, gust
 
 
 def thunder_clap(dist, rng, sec=12.0):
@@ -289,6 +366,8 @@ def sound_delay(km):
 
 
 class Player:
+    WIND_GAIN = 0.35   # a full gust at the default volume ~ the heavy rain's roar
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.loops = {}
@@ -299,6 +378,7 @@ class Player:
                 self.loops[layer] = [make_loop(a), random.randrange(len(a) // 2)]
         # no recording for rain or patter: compute them live
         self.synth = RainSynth() if not ("rain" in self.loops and "patter" in self.loops) else None
+        self.wind = Wind(np.random.default_rng())
         self.claps = [c for c in (decode(f) for f in files("thunder")) if c is not None]
         # near/mid/far versions behind the window, built in the background
         self.pools = None
@@ -367,9 +447,15 @@ class Player:
             ramp = np.linspace(g0, self.gain[layer], BLOCK, dtype=np.float32)[:, None]
             out += buf[idx] * ramp
             st[1] = (pos + BLOCK) % len(buf)
+        wsig, gust = self.wind.block(c)
+        if "wind" not in self.loops:
+            L = c["wind"]
+            g0 = self.gain["wind"]
+            self.gain["wind"] = g0 + ((float(L["volume"]) if L["on"] else 0.0) - g0) * k
+            out += wsig * self.WIND_GAIN * np.linspace(g0, self.gain["wind"], BLOCK, dtype=np.float32)[:, None]
         if self.synth:
             # intensity is the extension's rain (1 = 100 %, a storm ~1.5): 100 % = "heavy"
-            patter, wash = self.synth.block(0.75 * float(c["intensity"]))
+            patter, wash = self.synth.block(0.75 * float(c["intensity"]), gust)
             for layer, sig in (("patter", patter), ("rain", wash)):
                 if layer in self.loops:
                     continue
