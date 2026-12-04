@@ -13,8 +13,11 @@ a small quick-settings desklet.
   focused window. Rain collects on it, runs off both ends, down the window's
   sides and falls from its bottom corners. The window itself stays dry, and
   a window in front hides the roofs behind it.
-- **Weather:** rain always, never, or at random: dry and rainy spells come and
-  go, and amount and wind drift slowly while it rains. With the anchor on
+- **Weather:** rain always, never, or changing by itself: dry and rainy
+  spells come and go, and amount and wind drift slowly while it rains.
+  "Natural" has long spells (mostly near your settings, now and then hours of
+  rain or only ten minutes); "lots of change" swaps showers, storms and sun
+  quickly. With the anchor on
   they stay near your settings; with it off they wander freely, from nothing
   to a downpour. The pane fogs up the longer and harder it rains, and clears
   again when it stops.
@@ -58,14 +61,14 @@ Then enable **Regen am Fenster** under *System Settings → Extensions* and add
 ## Usage
 
 The desklet shows the weather like a weather app: the current conditions,
-rain, wind and fog, and a forecast for the next 30 minutes (in random mode
-it is real: the next spell is planned ahead). "Wetter einstellen" opens the
+rain, wind and fog, and a forecast for the next 30 minutes (in changing
+weather it is real: the next spell is planned ahead). In changing weather,
+"Wetter lenken" nudges it: clear up, less, more, or a storm. It is not a
+setting: the weather turns that way at its own pace (a storm takes several
+minutes to pull away, light rain a couple) and then carries on by itself. "Wetter einstellen" opens the
 controls: it switches the effect on and off, toggles sound, "over all
 windows" and the weather mode, and has sliders for amount, fog,
 volume and wind (middle = calm). The gear opens all settings.
-The calendar icon in the top right corner shows the real weather for the
-next 10 days, hour by hour, for the place set under "Ort für die
-10-Tage-Vorhersage" (data from [open-meteo.com](https://open-meteo.com)).
 
 `Super+U` toggles a roof over the focused window (only in "over all windows"
 mode; the key can be changed in the settings).

@@ -106,7 +106,8 @@
     "description": "Regen",
     "options": {
       "An (regnet immer)": "on",
-      "Zufall (Regen, Menge, Beschlag und Wind ändern sich langsam)": "random",
+      "Natürlich (lange Phasen: mal 10 Minuten, mal Stunden Regen)": "natural",
+      "Abwechslungsreich (viel Wechsel: Schauer, Gewitter, Sonne)": "random",
       "Aus (Scheibe trocknet)": "off"
     }
   },
@@ -116,9 +117,9 @@
     "max": 480,
     "step": 5,
     "units": "min",
-    "default": 30,
-    "description": "Zufall: trockene Phasen dauern im Schnitt",
-    "dependency": "weather=random"
+    "default": 45,
+    "description": "Wechselndes Wetter: trockene Phasen dauern im Schnitt",
+    "dependency": "weather!=on"
   },
   "weather-wet": {
     "type": "spinbutton",
@@ -126,9 +127,9 @@
     "max": 240,
     "step": 5,
     "units": "min",
-    "default": 15,
-    "description": "Zufall: Regen dauert im Schnitt",
-    "dependency": "weather=random"
+    "default": 40,
+    "description": "Wechselndes Wetter: Regen dauert im Schnitt",
+    "dependency": "weather!=on"
   },
   "weather-random": {
     "type": "scale",
@@ -136,15 +137,15 @@
     "max": 1,
     "step": 0.05,
     "default": 0.6,
-    "description": "Zufall: wie stark Dauer, Menge, Beschlag und Wind schwanken",
-    "dependency": "weather=random"
+    "description": "Wechselndes Wetter: wie stark Menge und Wind schwanken (abwechslungsreich: auch die Dauer)",
+    "dependency": "weather!=on"
   },
   "weather-anchor": {
     "type": "switch",
     "default": true,
-    "description": "Zufall: Anker auf meine Werte",
+    "description": "Wechselndes Wetter: Anker auf meine Werte",
     "tooltip": "An: Menge und Wind schwanken nur in einem Band um deine Einstellung. Aus: sie wandern frei, bis ganz aus oder ganz voll.",
-    "dependency": "weather=random"
+    "dependency": "weather!=on"
   },
   "storm-chance": {
     "type": "scale",
@@ -152,8 +153,8 @@
     "max": 1,
     "step": 0.05,
     "default": 0.25,
-    "description": "Zufall: Anteil der Regenphasen, die ein Gewitter werden",
-    "dependency": "weather=random"
+    "description": "Wechselndes Wetter: Anteil der Regenphasen, die ein Gewitter werden",
+    "dependency": "weather!=on"
   },
   "wind": {
     "type": "scale",
@@ -191,12 +192,6 @@
     "units": "°",
     "description": "Breitengrad (für Sonnenauf- und -untergang)",
     "dependency": "daylight-mode=auto"
-  },
-  "forecast-place": {
-    "type": "entry",
-    "default": "",
-    "description": "Ort für die 10-Tage-Vorhersage",
-    "tooltip": "Stadt, z. B. Hamburg. Das Kalender-Symbol im Wetter-Desklet zeigt dafür die Vorhersage Stunde für Stunde (Daten von open-meteo.com)."
   },
   "header-sound": {
     "type": "header",
@@ -292,5 +287,9 @@
     "step": 1,
     "default": 0,
     "description": "Gewitter jetzt (intern, vom Desklet)"
+  },
+  "nudge": {
+    "type": "generic",
+    "default": "0 none"
   }
 }

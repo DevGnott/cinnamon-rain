@@ -13,6 +13,7 @@ const SOUND_RETRY_S = 10;
 const STORM_RAIN = 1.5;      // 1.5 x the 100 % amount (twice the drops: the curve is steep)
 const STORM_LEAD_S = 150;    // clouds arrive this long before the storm's rain
 
+function gauss() { return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random()); }
 function smooth(a, b, x) { let t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
 const STATUS_PATH = GLib.build_filenamev([GLib.get_user_runtime_dir(), "cinnamon-rain-weather.json"]);
 
@@ -95,7 +96,7 @@ class Controller {
             mine("rain");
             // turning the amount during a dry spell means: I want rain now
             let w = this._wx;
-            if (w && this.weather === "random" && !w.raining) {
+            if (w && this.changing && !w.raining) {
                 let now = GLib.get_monotonic_time() / 1e6;
                 w.raining = true;
                 w.spell = 1;
@@ -141,6 +142,8 @@ class Controller {
         this.settings.bind("storm-chance", "stormChance", null);
         // the desklet's "Gewitter jetzt" button counts this up
         this.settings.bind("thunder-now", "thunderNow", () => this._startStorm());
+        // the desklet's steer buttons write "<count> <clear|less|more|storm>"
+        this.settings.bind("nudge", "nudge", () => this._nudge());
         this._thunderCount = 0;
         this._thunderStrength = 0.7;
 
@@ -162,10 +165,15 @@ class Controller {
     }
 
     // how hard it rains right now: the amount setting times the weather
-    // In "random" weather, amount, fog and wind wander slowly around the
+    // In changing weather, amount and wind wander slowly around the
     // settings; otherwise the settings apply as they are.
     // A storm (w.mix 0..1, fading in and out) takes over: far more rain than
     // 100 %, strong wind from the storm's side, gusts, a fogged pane.
+    // the weather changes by itself: "random" (lots of change) or "natural" (long spells)
+    get changing() {
+        return this.weather === "random" || this.weather === "natural";
+    }
+
     get rainNow() {
         if (this.rainStrength <= 0)
             return 0;   // amount 0 = no rain at all, not even a drifting drizzle
@@ -191,7 +199,7 @@ class Controller {
     }
     _drift(key, base) {
         let d = this._wd && this._wd[key];
-        return this.weather === "random" && d ? d.v : base;
+        return this.changing && d ? d.v : base;
     }
 
     // One slowly wandering value: every 1-4 minutes it picks a new goal near
@@ -200,7 +208,7 @@ class Controller {
     _wander(key, base, lo, hi, now) {
         this._wd = this._wd || {};
         let d = this._wd[key];
-        if (!d || this.weather !== "random") {
+        if (!d || !this.changing) {
             // fresh start (or a change by hand): stay put for a while first
             this._wd[key] = { v: base, target: base, next: now + 60 + Math.random() * 180 };
             return;
@@ -225,7 +233,7 @@ class Controller {
     // Rain fades in and out over about 1.5 minutes.
     _weatherTick(changed) {
         let w = this._wx, now = GLib.get_monotonic_time() / 1e6;
-        if (this.weather === "random") {
+        if (this.changing) {
             let rnd = this.weatherRandom;
             if (now >= w.until) {
                 // the next spell is planned one ahead, so the forecast is real
@@ -239,11 +247,11 @@ class Controller {
                 w.until = now + ph.len;
                 w.next = this._planPhase(!w.raining);
                 if (ph.storm && !w.storm)
-                    w.storm = { from: now, rainAt: now + (first ? 60 : 0), end: w.until, dir: this._stormDir() };
+                    w.storm = { from: now, rainAt: now + (first ? 60 : 0), end: Math.min(w.until, now + (ph.stormLen || ph.len)), dir: this._stormDir() };
             }
             // the clouds of a coming storm show up a while before its rain
             if (!w.storm && !w.raining && w.next && w.next.storm && now >= w.until - STORM_LEAD_S)
-                w.storm = { from: now, rainAt: w.until, end: w.until + w.next.len, dir: this._stormDir() };
+                w.storm = { from: now, rainAt: w.until, end: w.until + (w.next.stormLen || w.next.len), dir: this._stormDir() };
             w.target = this._phaseTarget(w.cur, w.curStart, now, w.raining, w.spell);
             w.gust = this._cellGust(w.cur, w.curStart, now);
         } else {
@@ -259,7 +267,7 @@ class Controller {
         w.mix += Math.max(-2 / 90, Math.min(2 / 60, mt - w.mix));
         if (w.storm && this.lightning && !this._boltId)
             this._armBolt();
-        let step = (changed && this.weather !== "random") || w.snap ? 1 : w.cur && w.cur.cells ? 2 / 40 : 2 / 90;
+        let step = (changed && !this.changing) || w.snap ? 1 : w.cur && w.cur.cells ? 2 / 40 : 2 / 90;
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
         this._wander("rain", this.rainStrength, 0, 1, now);
@@ -282,12 +290,19 @@ class Controller {
         }
     }
 
-    _planPhase(raining) {
+    _planPhase(raining, noStorm) {
         let rnd = this.weatherRandom;
-        let len = (raining ? this.weatherWet : this.weatherDry) * 60 * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
+        let mean = (raining ? this.weatherWet : this.weatherDry) * 60;
+        // natural: mostly near the setting, now and then hours or only minutes
+        // (rain set to 40 min: ~10 % under 10 min, ~16 % over 2 h, a few over 4 h)
+        let len = this.weather === "natural"
+            ? Math.min(6 * 3600, Math.max(8 * 60, mean * Math.exp(1.1 * gauss())))
+            : mean * (1 + rnd * 0.9 * (Math.random() * 2 - 1));
         let ph = { raining, len: Math.max(30, len), spell: 1 - rnd * 0.7 * Math.random(),
-                   storm: raining && Math.random() < this.stormChance,
+                   storm: raining && !noStorm && Math.random() < this.stormChance,
                    clear: 0.25 + 0.75 * Math.random() };   // dry spells: sunny or grey
+        // a storm passes in 10-35 min; a longer rain phase goes on as rain after it
+        if (ph.storm) ph.stormLen = Math.min(ph.len, (10 + 25 * Math.random()) * 60);
         if (raining && !ph.storm && Math.random() < 0.5) {
             // showers: cells pass by one after another, each its own length and
             // strength, with a gust front just before it; between them it only
@@ -332,7 +347,7 @@ class Controller {
     // the cell of the current showers: seconds until the next one, or until this one is gone
     _cellInfo(now) {
         let w = this._wx, ph = w.cur;
-        if (this.weather !== "random" || !ph || !ph.cells) return null;
+        if (!this.changing || !ph || !ph.cells) return null;
         for (let c of ph.cells) {
             let a = w.curStart + c.at;
             if (now < a) return { next: a - now, left: -1 };
@@ -365,7 +380,7 @@ class Controller {
         let warm = Math.max(0, 1 - Math.abs(h - 2) / 11) * (1 - 0.75 * Math.min(1, rain * 2 + w.mix));
         let clear = 0;
         if (this.weather === "off") clear = 0.85;
-        else if (this.weather === "random") clear = w.cur ? (w.cur.raining ? (w.cur.cells ? 0.6 * (w.cur.clear || 0.5) : 0) : (w.cur.clear || 0.6)) : 0.6;
+        else if (this.changing) clear = w.cur ? (w.cur.raining ? (w.cur.cells ? 0.6 * (w.cur.clear || 0.5) : 0) : (w.cur.clear || 0.6)) : 0.6;
         let sunT = rain < 0.03 && !w.storm ? clear * day : 0;
         w.sun += Math.max(-2 / 30, Math.min(2 / 90, sunT - w.sun));
         // a rainbow: the sun comes out while the shower moves on
@@ -385,18 +400,93 @@ class Controller {
         return Math.abs(wd) > 0.05 ? Math.sign(wd) : (Math.random() < 0.5 ? -1 : 1);
     }
 
-    // "Gewitter jetzt": clouds now, the storm's rain a minute later
-    _startStorm() {
+    // "Gewitter jetzt": clouds now, the storm's rain a minute (lead) later
+    _startStorm(lead = 60) {
         let w = this._wx, now = GLib.get_monotonic_time() / 1e6;
-        let len = Math.max(8 * 60, this.weatherWet * 60 * 0.6);
-        w.storm = { from: now, rainAt: now + 60, end: now + 60 + len, dir: this._stormDir() };
-        if (this.weather === "random") {
+        let len = Math.max(8 * 60, Math.min(40 * 60, this.weatherWet * 60 * 0.6));
+        w.storm = { from: now, rainAt: now + lead, end: now + lead + len, dir: this._stormDir() };
+        if (this.changing) {
             w.raining = true;
             w.spell = 1;
             w.cur = { raining: true, spell: 1, storm: true };
             w.curStart = now;
             w.until = w.storm.end;
             w.next = this._planPhase(false);
+        }
+        this._weatherTick(false);
+    }
+
+    // The desklet's steer buttons: a nudge, not a setting. The weather turns
+    // that way at its own pace, longer the bigger the change (a storm takes
+    // ~9 min to pull away, light rain 2-3), and then carries on by itself:
+    // the steered amount holds 20-40 min, then wanders again.
+    _nudge() {
+        let dir = String(this.nudge || "").split(" ")[1];
+        if (!dir || !this.changing)
+            return;
+        let w = this._wx, now = GLib.get_monotonic_time() / 1e6, r = this.rainNow;
+        this._wander("rain", this.rainStrength, 0, 1, now);   // the wandering amount exists
+        let d = this._wd.rain;
+        let steer = v => { d.target = Math.max(0, Math.min(1, v)); d.next = now + (20 + 20 * Math.random()) * 60; };
+        let coming = w.storm && now < w.storm.rainAt;
+        let calmNext = () => { if (w.next && w.next.storm) w.next = this._planPhase(w.next.raining, true); };
+        if (dir === "less" && w.raining && !w.storm && r < 0.15)
+            dir = "clear";
+        if (dir === "clear" || dir === "less") {
+            if (coming) {
+                w.storm = null;   // its clouds pass by
+                calmNext();
+            } else if (w.storm) {
+                // it pulls away; "less" leaves rain behind it
+                w.storm.end = Math.min(w.storm.end, now + (dir === "clear" ? 240 + 300 * w.mix : 180 + 180 * w.mix));
+                if (dir === "less") steer(Math.min(d.v, 0.55));
+            }
+            if (dir === "clear" && w.raining) {
+                // the rain thins out, then stops
+                let T = 120 + 300 * Math.min(1, r / 1.5) + (w.storm ? 120 : 0);
+                w.until = Math.min(w.until, now + T);
+                w.next = this._planPhase(false);
+                steer(d.v * 0.4);
+            } else if (dir === "less" && w.raining && !w.storm) {
+                steer(d.v * 0.5);
+            } else if (!w.raining) {
+                // dry: stays dry for longer
+                w.until += Math.max(10 * 60, 0.5 * Math.max(0, w.until - now));
+                calmNext();
+            }
+        } else if (dir === "more") {
+            if (!w.raining) {
+                // clouds come in, rain in 2-4 min
+                w.until = Math.min(w.until, now + 120 + 120 * Math.random());
+                if (!w.next || !w.next.raining || w.next.storm) w.next = this._planPhase(true, true);
+                steer(Math.max(d.v, 0.45));
+            } else if (w.storm) {
+                w.storm.end += 10 * 60;
+                w.until = Math.max(w.until, w.storm.end);
+            } else if (d.v >= 0.85) {
+                this._startStorm(180);
+            } else {
+                // showers fill in to steady rain
+                if (w.cur && w.cur.cells) {
+                    w.cur = { raining: true, spell: 1, clear: w.cur.clear };
+                    w.curStart = now;
+                }
+                steer(d.v * 1.5 + 0.15);
+                w.until = Math.max(w.until, now + 20 * 60);
+            }
+        } else if (dir === "storm") {
+            if (w.storm) {
+                w.storm.end += 10 * 60;
+                if (w.raining) w.until = Math.max(w.until, w.storm.end);
+            } else if (w.raining) {
+                this._startStorm(120);
+            } else {
+                // clouds build up for 4 min, then the storm's rain
+                let len = Math.max(8 * 60, Math.min(40 * 60, this.weatherWet * 60 * 0.6));
+                w.storm = { from: now, rainAt: now + 240, end: now + 240 + len, dir: this._stormDir() };
+                w.until = now + 240;
+                w.next = { raining: true, len, spell: 1, storm: true, clear: 0.5 };
+            }
         }
         this._weatherTick(false);
     }
@@ -460,7 +550,7 @@ class Controller {
             let step = Math.min(10, end - t);
             t += step;
             let target;
-            if (this.weather !== "random")
+            if (!this.changing)
                 target = this.weather === "off" ? 0 : 1;
             else if (t < w.until || !w.next)
                 target = this._phaseTarget(w.cur, w.curStart, t, w.raining, w.spell);
@@ -472,10 +562,10 @@ class Controller {
             level += Math.max(-step / sp, Math.min(step / sp, target - level));
         }
         let storm = (w.storm && end >= w.storm.rainAt && end < w.storm.end) ||
-            (this.weather === "random" && w.next && w.next.storm && end >= w.until && end < w.until + w.next.len);
+            (this.changing && w.next && w.next.storm && end >= w.until && end < w.until + (w.next.stormLen || w.next.len));
         let glide = (key, base, range) => {
             let d = this._wd && this._wd[key];
-            if (this.weather !== "random" || !d) return base;
+            if (!this.changing || !d) return base;
             let r = range * 0.15 / 60 * dt;
             return d.v + Math.max(-r, Math.min(r, d.target - d.v));
         };
@@ -495,9 +585,9 @@ class Controller {
             rain: this.rainNow, fog: this.fogNow, wind: this.windNow, gusts: this.gustsNow,
             storm: w.mix, stormComing: !!(w.storm && now < w.storm.rainAt),
             stormIn: w.storm ? Math.max(0, w.storm.rainAt - now) : -1,
-            raining: this.weather === "random" ? w.raining : this.weather !== "off",
-            phaseLeft: this.weather === "random" ? Math.max(0, w.until - now) : -1,
-            showers: !!(this.weather === "random" && w.cur && w.cur.cells && w.raining), cell: this._cellInfo(now),
+            raining: this.changing ? w.raining : this.weather !== "off",
+            phaseLeft: this.changing ? Math.max(0, w.until - now) : -1,
+            showers: !!(this.changing && w.cur && w.cur.cells && w.raining), cell: this._cellInfo(now),
             day: w.light[0], sun: w.sun, bow: w.bow, elev: w.elev,
             forecast: [5, 10, 15, 20, 30].map(m => Object.assign({ min: m }, this._predict(m * 60, now))),
         };
