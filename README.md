@@ -14,9 +14,10 @@ a small quick-settings desklet.
   sides and falls from its bottom corners. The window itself stays dry, and
   a window in front hides the roofs behind it.
 - **Weather:** rain always, never, or at random: dry and rainy spells come and
-  go, and amount, fog and wind drift slowly while it rains. With the anchor
-  on they stay near your settings; with it off they wander freely, from
-  nothing to a downpour.
+  go, and amount and wind drift slowly while it rains. With the anchor on
+  they stay near your settings; with it off they wander freely, from nothing
+  to a downpour. The pane fogs up the longer and harder it rains, and clears
+  again when it stops.
 - **Time of day:** the light outside follows the clock: dark and bluish at
   night, warm when the sun is low (latitude setting, longitude from the time
   zone).

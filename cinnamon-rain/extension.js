@@ -172,9 +172,11 @@ class Controller {
         let base = this._drift("rain", this.rainStrength) * this._wx.level;
         return base + (STORM_RAIN - base) * this._wx.mix;
     }
+    // The pane fogs up while it keeps raining (see _weatherTick: wet), the
+    // harder the rain the more; the setting is how far: at 50 % lasting heavy
+    // rain or a storm fogs it to ~75 %, an hour of 5 % drizzle to ~10 %.
     get fogNow() {
-        let base = this._drift("fog", this.fog) * (1 - 0.75 * this._wx.sun);   // sunshine dries the pane
-        return base + (Math.max(base, 0.6) - base) * this._wx.mix;
+        return Math.min(1, 1.5 * this.fog * (this._wx.wet || 0));
     }
     get windNow() {
         let base = this._drift("wind", this.wind);
@@ -195,9 +197,7 @@ class Controller {
     // One slowly wandering value: every 1-4 minutes it picks a new goal near
     // where it is (how far: weather-random), pulled a bit back towards the
     // setting, and glides there at most 15 % of its range per minute.
-    // pull: without the anchor, drift back toward this value (fog: mostly a
-    // clear pane with fogged spells, instead of getting stuck fogged up)
-    _wander(key, base, lo, hi, now, pull) {
+    _wander(key, base, lo, hi, now) {
         this._wd = this._wd || {};
         let d = this._wd[key];
         if (!d || this.weather !== "random") {
@@ -212,8 +212,6 @@ class Controller {
                 // anchored: stays in a band around the setting (wider with more randomness)
                 let band = (hi - lo) * (0.1 + 0.25 * this.weatherRandom);
                 goal = Math.max(base - band, Math.min(base + band, goal + 0.3 * (base - d.v)));
-            } else if (pull !== undefined) {
-                goal += 0.35 * (pull - d.v);
             }
             d.target = Math.max(lo, Math.min(hi, goal));
             d.next = now + 60 + Math.random() * 180;
@@ -265,7 +263,14 @@ class Controller {
         w.snap = false;
         w.level += Math.max(-step, Math.min(step, w.target - w.level));
         this._wander("rain", this.rainStrength, 0, 1, now);
-        this._wander("fog", this.fog, 0, 1, now, 0.08);
+        // the pane's wetness: creeps toward what the current rain would give in
+        // the long run (drizzle a little, a downpour fully); slowly, faster the
+        // harder it rains (~25 min in drizzle, ~8 in a storm); dries in ~8 min
+        // after the rain, ~3 in sunshine
+        let r = this.rainNow, eq = Math.pow(Math.min(1, r / 0.8), 0.7);
+        if (w.wet === undefined) w.wet = eq;
+        let tau = eq > w.wet ? 900 / (0.5 + r) : w.sun > 0.2 ? 180 : 480;
+        w.wet += (eq - w.wet) * (1 - Math.exp(-2 / tau));
         this._wander("wind", this.wind, -1, 1, now);
         this._sky(now);
         this._writeStatus(now);

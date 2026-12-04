@@ -69,7 +69,8 @@
     "max": 1.0,
     "step": 0.05,
     "default": 0.5,
-    "description": "Beschlag (Unschaerfe der Scheibe)"
+    "description": "Beschlag (Unschaerfe der Scheibe)",
+    "tooltip": "Wie stark die Scheibe bei laengerem Regen beschlaegt. Trocken bleibt sie klar; je laenger und staerker es regnet, desto mehr beschlaegt sie."
   },
   "fps": {
     "type": "spinbutton",
@@ -142,7 +143,7 @@
     "type": "switch",
     "default": true,
     "description": "Zufall: Anker auf meine Werte",
-    "tooltip": "An: Menge, Beschlag und Wind schwanken nur in einem Band um deine Einstellung. Aus: sie wandern frei, bis ganz aus oder ganz voll.",
+    "tooltip": "An: Menge und Wind schwanken nur in einem Band um deine Einstellung. Aus: sie wandern frei, bis ganz aus oder ganz voll.",
     "dependency": "weather=random"
   },
   "storm-chance": {
