@@ -110,6 +110,19 @@ def shape(x, lo=None, hi=None, order=2, tilt=0.0):
     return np.fft.irfft(np.fft.rfft(x, axis=0) * g, n=n, axis=0)
 
 
+def rain_amt(i):
+    """The extension's rain (1 = 100 %, a storm 1.5) -> the synth's amount.
+    Up to 50 % and at 100 % as before (0.75 * i); in between it climbs faster,
+    so 70 % already has some of the heavy rain's rush (user: 70 % sounded
+    like 50 %); a storm reaches the full downpour."""
+    if i <= 0.5:
+        return 0.75 * i
+    if i <= 1.0:
+        x = (i - 0.5) / 0.5
+        return 0.375 + 0.375 * (1 - (1 - x) ** 2)
+    return min(1.0, 0.75 + 0.5 * (i - 1.0))
+
+
 class RainSynth:
     """Rain on the window, computed live from the rain amount (0..1). Recipe the
     user approved by ear (2026-12-03):
@@ -480,8 +493,7 @@ class Player:
             self.gain["wind"] = g0 + ((float(L["volume"]) if L["on"] else 0.0) - g0) * k
             out += wsig * self.WIND_GAIN * np.linspace(g0, self.gain["wind"], BLOCK, dtype=np.float32)[:, None]
         if self.synth:
-            # intensity is the extension's rain (1 = 100 %, a storm ~1.5): 100 % = "heavy"
-            patter, wash = self.synth.block(0.75 * float(c["intensity"]), gust)
+            patter, wash = self.synth.block(rain_amt(float(c["intensity"])), gust)
             for layer, sig in (("patter", patter), ("rain", wash)):
                 if layer in self.loops:
                     continue
