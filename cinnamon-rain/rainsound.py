@@ -164,12 +164,12 @@ class RainSynth:
             lps.append(shape(k, None, 1800))
         return centers, ks, lps
 
-    def _hits(self, bank, rate, size0, gain, a, film):
+    def _hits(self, bank, rate, size0, gain, a, film, pitch=1.0):
         centers, ks, lps = bank
         rng = self.rng
         for _ in range(rng.poisson(rate * BLOCK / SR)):
             size = min(3.0, max(0.05, rng.lognormal(np.log(size0 + (1 - size0) * a), 0.45)))
-            fc = centers[-1] / (1 + 2.5 * size)            # small drop = high, big = low
+            fc = centers[-1] / (1 + 2.5 * size) * pitch    # small drop = high, big = low
             b = int(np.abs(np.log(centers) - np.log(fc)).argmin())
             k = ks[b] * (1 - film) + lps[b] * film
             pan = rng.uniform(0.1, 0.9)
@@ -191,9 +191,13 @@ class RainSynth:
         # rain on they fade into the duller (water film) version
         v = min(1.0, max(0.0, (a - 0.3) / 0.45))
         film = 0.9 * v * v * (3 - 2 * v)
+        # fast heavy rain crackled sharply: above 0.5 (the approved light part
+        # stays as it is) the pane's ticks get a little lower, i.e. softer
+        hv = min(1.0, max(0.0, (a - 0.5) / 0.3))
+        pitch = 1.0 - 0.3 * hv * hv * (3 - 2 * hv)
         # indoors you only hear the drops that hit your own pane: few in light rain
         # (~2/s drizzle, ~10/s light), and those are the bigger, lower ones
-        self._hits(self.pane, 6300 ** ha, 0.45, 0.3, ha, film)
+        self._hits(self.pane, 6300 ** ha, 0.45, 0.3 * (1 - 0.3 * (1 - pitch)), ha, film, pitch)   # same loudness
         self._hits(self.sill, 0.2 * (40 / 0.2) ** ha, 0.4, 0.3, ha, film)
         patter = self.acc[:BLOCK].astype(np.float32)
         self.acc = np.roll(self.acc, -BLOCK, axis=0)
