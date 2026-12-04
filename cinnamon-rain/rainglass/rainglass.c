@@ -36,46 +36,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define MAX_DROPS 16000
-#define MAX_INST  (MAX_DROPS * 3)
-#define MAX_ROOFS 16
-#define MAX_WINS  16
-
-typedef struct {
-    float x, y, r;          // device px, y down
-    float vy;               // slide speed px/s, 0 = resting
-    float stretch;          // 0..1, teardrop elongation while sliding
-    float bend;             // sideways lean of the tail
-    float drift;            // sideways drift while sliding
-    float trail;            // distance since the last left-behind drop
-    float stick;            // seconds left of braking
-    float bk;               // braking rate, 1/s
-    float budget;           // distance left of a short slide, < 0 = until it stops by itself
-    float seed;             // per-drop randomness for its shape
-    float grip;             // 0..1 how sticky this drop is: stops and stutters more
-    float relax;            // how fast it rounds off after stopping, 1/s
-    float lobeA, lobeK;     // bulge left by the last drop it swallowed: direction, strength
-    float layX, layY;       // its water strand is laid down up to here
-    float r0;               // size when it started sliding: only big ones become streams
-    int alive;
-} Drop;
-
-typedef struct { float x, y, r, stretch, bend; } Inst;
-
-#define MAX_NODES 12000
-typedef struct { float x, y, w, w0, rate; } Node;   // a point of a stream: width now, width laid (< 0 = taken up), thinning px/s
-
-typedef struct {
-    int id;
-    float x, y, w, h;       // the window under the roof
-    float appear;           // 0..1 extend animation
-    int gone;               // removed: retracting, then deleted
-    float water;            // water lying on the roof (sum of r^2)
-    float wet[2];           // stream down the window's left/right side (0..1)
-    float front[2];         // how far down the side it has run (0..1)
-    int z;                  // its window's place in S.wins (bottom to top); windows above hide it
-} Roof;
+#include "rainsim.h"
 
 typedef struct {
     int overlay;
@@ -91,38 +52,30 @@ typedef struct {
 
 static struct {
     View views[2]; int nviews;
-    int W, H;                    // device px of the window
+    RainSim sim;                 // the drops; sim.W/H = device px of the window, sim.px, sim.rain, ...
     int hw, hh;                  // height map size (half res)
     float scale;                 // GDK scale factor
     float mon[16]; int nmon;     // monitor rects, device px, y down
 
     // settings
-    float rain, speed, fog, px; int fps;
+    float fog; int fps;
     float fogShown;              // fog glides to a new value instead of jumping
     unsigned frameNo;
-    int curFps, moving;          // timer rate now (low when idle), drops sliding
+    int curFps;                  // timer rate now (low when idle)
     float idleT;                 // seconds nothing has moved
     float dryT;                  // seconds without rain (roofs fold away)
     float light[4], lightShown[4];   // daylight 0..1, warm low sun, sunshine, rainbow
     gboolean paused;
     float flash, flashT, flashShown, flashPeak;
 
-    Drop drops[MAX_DROPS]; int ndrops;
-    Node nodes[MAX_NODES]; int nnodes;  // streams in heavy rain
-    Inst addD[MAX_INST]; int naddD;     // new droplets for the persistent layer
-    Inst erase[MAX_INST]; int nerase;   // wipe discs (sliding drops)
-    Inst big[MAX_INST]; int nbig;
-    Inst film[MAX_INST]; int nfilm;     // stream water: drawn flatter than drops
     unsigned simFrame;
 
-    Roof roofs[MAX_ROOFS]; int nroofs;
-    float wins[MAX_WINS * 4]; int nwins;
     unsigned long xid[MAX_WINS]; int xw[MAX_WINS], xh[MAX_WINS];   // X window + client size per entry of wins
     unsigned ovSig;                     // fingerprint of the overlay as last drawn
     int skipViews;                      // debug: SKIP 1 = no overlay redraws, 2 = no desktop redraws
     int ambiOn, ambN;                   // ambilight: on, how many windows glow (max 2)
     float ambR[8], ambC[192], ambA[6], ambL[2];   // their rects, 4x8 edge colours, average, strength
-    float wind, gust, windEff;   // -1..1 setting, gustiness 0..1, current wind with gusts
+    float wind, gust;            // -1..1 setting, gustiness 0..1 (sim.windEff: current wind with gusts)
     // storm clouds: they come in from one side along the top edge.
     // lead/trail: front and back edge, px measured from the side they come from
     int storm, cdir; float cLead, cTrail, cDrift, cover;
@@ -130,44 +83,10 @@ static struct {
 
     char *wallPath;
     gint64 lastUs;
-    double t;
     guint timer;
     GSettings *bgSettings;
 } S;
 
-static float frand(void) { return (float)rand() / (float)RAND_MAX; }
-
-#define ROOF_H  (4.5f * S.px)   // keep in step with RH in FS_OVER
-#define ROOF_OV (8.0f * S.px)
-
-static float roof_top(const Roof *r) { return r->y - ROOF_H; }
-static float roof_x0(const Roof *r) { return r->x - ROOF_OV; }
-static float roof_x1(const Roof *r) { return r->x + r->w + ROOF_OV; }
-
-// the water film on a roof, 0..1 for drawing
-static float roof_film(const Roof *r) {
-    float rest = (roof_x1(r) - roof_x0(r)) * S.px * 0.6f;
-    return CLAMP(r->water / rest * 0.3f, 0.0f, 1.0f);
-}
-
-// is (x, y) covered by a window above stack place z?
-static int in_front(int z, float x, float y) {
-    for (int j = MAX(z + 1, 0); j < S.nwins; j++) {
-        float *w = &S.wins[j * 4];
-        if (x >= w[0] && y >= w[1] && x < w[0] + w[2] && y < w[1] + w[3]) return 1;
-    }
-    return 0;
-}
-
-// the dry zone of a roof: from its top down to the window's bottom edge
-static Roof *roof_covering(float x, float y) {
-    for (int i = 0; i < S.nroofs; i++) {
-        Roof *r = &S.roofs[i];
-        if (r->gone || r->appear < 0.3f) continue;
-        if (x >= roof_x0(r) && x <= roof_x1(r) && y >= roof_top(r) && y <= r->y + r->h && !in_front(r->z, x, y)) return r;
-    }
-    return NULL;
-}
 // ---------------------------------------------------------------- shaders --
 static const char *VS_QUAD =
     "#version 330 core\n"
@@ -667,403 +586,6 @@ static void make_target(GLuint *tex, GLuint *fbo, int w, int h) {
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
-// ------------------------------------------------------------ simulation --
-static Drop *new_drop(float x, float y, float r) {
-    if (S.ndrops >= MAX_DROPS) return NULL;
-    Drop *d = &S.drops[S.ndrops++];
-    memset(d, 0, sizeof *d);
-    d->x = x; d->y = y; d->r = r; d->alive = 1;
-    d->layX = x; d->layY = y;
-    d->drift = (frand() - 0.5f) * 0.4f;
-    d->budget = -1.0f;
-    d->seed = frand();
-    d->grip = frand();
-    d->relax = 0.4f + 3.0f * frand() * frand();
-    d->lobeA = frand() * 6.2832f;
-    return d;
-}
-
-static void add_inst(Inst *arr, int *n, float x, float y, float r, float s, float b) {
-    if (*n >= MAX_INST) return;
-    arr[*n] = (Inst){ x * 0.5f, y * 0.5f, r * 0.5f, s, b };   // to half-res height map
-    (*n)++;
-}
-
-// merge drops that touch (spatial hash on a coarse grid)
-#define GRID 64
-static int grid_head[GRID * GRID], grid_next[MAX_DROPS];
-
-// Streams (heavy rain). A sliding drop lays nodes behind it, as wide as
-// itself. The water drains down the stream, so each node thins with age:
-// the top (oldest) part goes first and the thinning runs downward. Below a
-// minimum the film breaks into a row of small resting beads. Drops that
-// cross a stream take its water up instead of wiping it, are drawn toward
-// it and follow it; growing that way they speed up or split (see break).
-static int node_head[GRID * GRID], node_next[MAX_NODES], node_grid_ok;
-
-static void lay_node(float x, float y, float w, float T) {
-    if (S.nnodes < MAX_NODES) S.nodes[S.nnodes++] = (Node){ x, y, w, w, w / T };
-}
-
-static void update_nodes(float dt) {
-    float P = S.px;
-    int n = 0;
-    for (int i = 0; i < S.nnodes; i++) {
-        Node *k = &S.nodes[i];
-        if (k->w0 < 0.0f) continue;                       // taken up by a drop
-        k->w -= k->rate * dt;
-        if (k->w < 0.35f * k->w0 || k->w < 1.2f * P) {
-            if (frand() < 0.25f)                          // beads up: about one bead per four widths
-                new_drop(k->x + (frand() - 0.5f) * k->w0 * 0.5f, k->y, MAX(1.2f * P, k->w0 * (0.2f + 0.25f * frand())));
-            continue;
-        }
-        S.nodes[n++] = *k;
-    }
-    S.nnodes = n;
-    float cw = S.W / (float)GRID, ch = S.H / (float)GRID;
-    for (int i = 0; i < GRID * GRID; i++) node_head[i] = -1;
-    for (int i = 0; i < n; i++) {
-        int gx = CLAMP((int)(S.nodes[i].x / cw), 0, GRID - 1), gy = CLAMP((int)(S.nodes[i].y / ch), 0, GRID - 1);
-        node_next[i] = node_head[gy * GRID + gx];
-        node_head[gy * GRID + gx] = i;
-    }
-    node_grid_ok = 1;
-    for (int i = 0; i < n; i++)
-        add_inst(S.film, &S.nfilm, S.nodes[i].x, S.nodes[i].y, S.nodes[i].w, 0.6f, 0.0f);
-}
-
-// a sliding drop meets stream water ahead or beside it: takes it up, is
-// pulled toward it; water a little further ahead draws it over
-static void absorb_nodes(Drop *d) {
-    if (!node_grid_ok) return;
-    float cw = S.W / (float)GRID, ch = S.H / (float)GRID, pull = 0.0f;
-    int gx = CLAMP((int)(d->x / cw), 0, GRID - 1), gy = CLAMP((int)(d->y / ch), 0, GRID - 1);
-    for (int oy = -1; oy <= 1; oy++) for (int ox = -1; ox <= 1; ox++) {
-        int cx = gx + ox, cy = gy + oy;
-        if (cx < 0 || cy < 0 || cx >= GRID || cy >= GRID) continue;
-        for (int j = node_head[cy * GRID + cx]; j >= 0; j = node_next[j]) {
-            Node *k = &S.nodes[j];
-            if (k->w0 < 0.0f || k->y < d->y - d->r * 0.5f) continue;   // gone, or behind it (its own stream)
-            float dx = k->x - d->x, dy = k->y - d->y, reach = d->r + k->w * 0.5f;
-            if (dx * dx + dy * dy < reach * reach) {
-                d->r = sqrtf(d->r * d->r + 0.1f * k->w * k->w);
-                d->x += dx * 0.25f;
-                k->w0 = -1.0f;
-            } else if (fabsf(dx) < 3.0f * d->r && dy < 4.0f * d->r)
-                pull += dx / (fabsf(dx) + d->r);
-        }
-    }
-    if (pull != 0.0f) d->drift = CLAMP(d->drift + CLAMP(pull, -1.0f, 1.0f) * 0.15f, -0.6f, 0.6f);
-}
-
-static void merge_pass(void) {
-    float cw = S.W / (float)GRID, ch = S.H / (float)GRID;
-    for (int i = 0; i < GRID * GRID; i++) grid_head[i] = -1;
-    for (int i = 0; i < S.ndrops; i++) {
-        Drop *d = &S.drops[i];
-        if (!d->alive) continue;
-        int gx = CLAMP((int)(d->x / cw), 0, GRID - 1), gy = CLAMP((int)(d->y / ch), 0, GRID - 1);
-        grid_next[i] = grid_head[gy * GRID + gx];
-        grid_head[gy * GRID + gx] = i;
-    }
-    for (int i = 0; i < S.ndrops; i++) {
-        Drop *a = &S.drops[i];
-        if (!a->alive) continue;
-        int gx = CLAMP((int)(a->x / cw), 0, GRID - 1), gy = CLAMP((int)(a->y / ch), 0, GRID - 1);
-        for (int oy = -1; oy <= 1; oy++) for (int ox = -1; ox <= 1; ox++) {
-            int cx = gx + ox, cy = gy + oy;
-            if (cx < 0 || cy < 0 || cx >= GRID || cy >= GRID) continue;
-            for (int j = grid_head[cy * GRID + cx]; j >= 0; j = grid_next[j]) {
-                if (j == i) continue;
-                Drop *b = &S.drops[j];
-                if (!b->alive || !a->alive) continue;
-                float dx = a->x - b->x, dy = a->y - b->y;
-                float lim = (a->r + b->r) * 0.62f;
-                if (dx * dx + dy * dy > lim * lim) continue;
-                Drop *big = a->r >= b->r ? a : b, *small = big == a ? b : a;
-                float ab = big->r * big->r, as = small->r * small->r;
-                big->x = (big->x * ab + small->x * as) / (ab + as);
-                if (big->vy <= 0.0f) big->y = (big->y * ab + small->y * as) / (ab + as);
-                big->r = sqrtf(ab + as * 0.9f);
-                // it bulges towards where the swallowed drop was, then rounds off
-                big->lobeA = atan2f(small->y - big->y, small->x - big->x);
-                big->lobeK = MIN(1.0f, big->lobeK * 0.5f + as / ab * 2.0f);
-                if (small->vy > big->vy) big->vy = small->vy;
-                if (big->vy > 0.0f) big->vy += S.px * 6.0f;      // a heavier drop speeds up
-                if (big->vy > 0.0f)                                // and is pulled toward what it swallowed
-                    big->drift = CLAMP(big->drift + CLAMP((small->x - big->x) / MAX(big->r, 1.0f), -1.0f, 1.0f) * 0.35f, -0.6f, 0.6f);
-                small->alive = 0;
-            }
-        }
-    }
-}
-
-static float smoothstep_f(float a, float b, float x) {
-    float t = CLAMP((x - a) / (b - a), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
-static void brake(Drop *d) {
-    d->stick = 0.1f + frand() * frand() * 1.6f;   // how long it slows down
-    d->bk = 1.5f + frand() * 8.0f;                // how hard
-}
-
-static void start_slide(Drop *d, float budget) {
-    d->vy = S.px * 8.0f;
-    d->layX = d->x; d->layY = d->y;
-    d->r0 = d->r;
-    d->budget = budget;
-    d->stick = 0.0f;
-    d->drift = CLAMP(d->drift + (frand() - 0.5f) * 0.3f, -0.6f, 0.6f);
-}
-
-// Roofs: rain spreads into a flat film that slowly runs to both ends and
-// from there down the window's sides like water down a wall; below the
-// window it falls freely (drawn in the overlay shader).
-static void roof_water(float dt) {
-    float P = S.px;
-    for (int i = 0; i < S.nroofs; i++) {
-        Roof *r = &S.roofs[i];
-        if (r->gone) { r->water = 0.0f; continue; }
-        float rest = (roof_x1(r) - roof_x0(r)) * P * 0.6f;   // a thin film just lies there
-        r->water -= r->water * 0.04f * dt;                    // and dries off slowly
-        float flow = MAX(r->water - rest, 0.0f) * 0.15f * dt;
-        r->water -= flow;
-        for (int e = 0; e < 2; e++) {
-            // stream strength follows the flow; its front creeps downwards
-            // 0..1 in normal rain; a storm floods the roof and it can double
-            float amt = S.rain + 2.0f * S.rain * S.rain;
-            float target = CLAMP(flow * 0.5f / MAX(dt, 1e-4f) / (40.0f * P * P), 0.0f, 1.0f) * (1.0f + CLAMP((amt - 3.0f) / 3.0f, 0.0f, 1.0f));
-            r->wet[e] += (target - r->wet[e]) * MIN(1.0f, dt * (target > r->wet[e] ? 0.6f : 0.12f));
-            if (r->wet[e] > 0.03f) r->front[e] = MIN(1.0f, r->front[e] + dt * P * (300.0f + 500.0f * r->wet[e]) / MAX(r->h, 1.0f));
-            else if (r->wet[e] < 0.01f) r->front[e] = 0.0f;
-        }
-    }
-}
-
-static void simulate(float dt) {
-    float P = S.px;
-    float area = (S.W * (float)S.H) / (3840.0f * 2160.0f);
-    S.naddD = S.nerase = S.nbig = S.nfilm = 0;
-
-    // rain hits the glass. Drops evaporate (see below), so how wet the glass
-    // gets follows the amount setting instead of always filling up.
-    // The slider is steeper at the top: 50 % is a good rain, 100 % half a storm.
-    float amt = S.rain + 2.0f * S.rain * S.rain;
-    float nDrops = amt * 75.0f * area * dt;
-    for (float k = frand(); k < nDrops; k += 1.0f) {
-        float rr = frand(), x = frand() * S.W, y = frand() * S.H, r = P * (2.2f + 5.0f * rr * rr);
-        Roof *rf = roof_covering(x, y);
-        if (rf) {
-            if (frand() < 0.35f) rf->water += r * r;  // the roof is thin: only some hit its top
-            continue;
-        }
-        new_drop(x, y, r);
-    }
-    float nTiny = amt * 700.0f * area * dt;
-    for (float k = frand(); k < nTiny; k += 1.0f) {
-        float rr = frand(), x = frand() * S.W, y = frand() * S.H;
-        if (roof_covering(x, y)) continue;
-        add_inst(S.addD, &S.naddD, x, y, P * (1.2f + 2.0f * rr * rr), 0, 0);
-    }
-
-    roof_water(dt);
-    float g = S.speed;
-    float heavy = 7.5f * P * (1.0f - 0.3f * fabsf(S.windEff));   // wind tears drops loose sooner
-    for (int i = 0; i < S.ndrops; i++) {
-        Drop *d = &S.drops[i];
-        if (!d->alive) continue;
-        if (d->vy <= 0.0f) {
-            // a roof that appears over resting drops keeps that area dry
-            Roof *cov = roof_covering(d->x, d->y);
-            if (cov && d->y > roof_top(cov) + ROOF_H) { d->alive = 0; continue; }
-            // resting: evaporates. Whether it lets go is pure chance, but the
-            // chance grows with its size (and with wind): a small drop may
-            // hang for ages, a big one rarely waits long. No fixed threshold,
-            // no fixed waiting time.
-            d->r -= P * 0.045f * (0.5f + d->seed) * (1.0f + 3.0f * S.lightShown[2]) * dt;   // sunshine dries the pane
-            float sz = smoothstep_f(3.5f * P, 12.0f * P, d->r);
-            float go = sz * (0.15f + 1.0f * (1.0f - d->grip)) * (1.0f + fabsf(S.windEff));
-            if (frand() < dt * go)
-                start_slide(d, d->r < heavy && frand() < 0.6f ? d->r * (1.5f + 6.0f * frand()) : -1.0f);
-            else if (d->r > 9.0f * P && frand() < dt * 0.02f) {
-                // a big resting drop falls apart into two
-                float r2 = d->r * (0.5f + 0.15f * frand());
-                float side = frand() < 0.5f ? -1.0f : 1.0f;
-                Drop *h = new_drop(d->x + side * d->r * 0.9f, d->y + d->r * 0.3f, r2);
-                if (h && frand() < 0.6f) start_slide(h, r2 * (2.0f + 6.0f * frand()));
-                d->r = sqrtf(MAX(d->r * d->r - r2 * r2, 0.0f));
-                d->x -= side * d->r * 0.2f;
-            }
-            d->stretch *= 1.0f - MIN(1.0f, dt * d->relax);
-        } else {
-            // In heavy rain most sliding drops become streams: they draw a
-            // water strand as wide as themselves and keep running until their
-            // water is used up; they only stutter, never stop.
-            int strand = d->r >= 3.5f * P && d->r0 >= 5.0f * P && fmodf(d->seed * 91.7f, 1.0f) < 0.55f * smoothstep_f(0.5f, 1.2f, S.rain);
-            if (strand) { d->budget = -1.0f; if (d->stick > 0.15f) d->stick = 0.04f + 0.1f * frand(); }
-            // Braking: the drop runs onto drier glass and slows down over a
-            // random time at a random rate. Sometimes it only hesitates and
-            // picks up again, sometimes it comes to rest.
-            if (d->stick > 0.0f) {
-                d->stick -= dt;
-                d->vy *= expf(-d->bk * dt);
-                if (strand) d->vy = MAX(d->vy, P * 10.0f);
-                else if (d->vy < P * 4.0f) { d->vy = 0.0f; d->stick = 0.0f; }
-            } else {
-                d->vy += g * (d->r / P) * P * 9.0f * dt;
-                d->vy = MIN(d->vy, P * (70.0f + 25.0f * d->r / P) * S.speed);    // big drops run faster, but don't race
-                // small and sticky drops brake often, big ones hardly ever
-                float stopRate = (0.08f + 0.9f * d->grip) * (1.0f - smoothstep_f(5.0f * P, 13.0f * P, d->r));
-                if (frand() < dt * stopRate) brake(d);
-            }
-            if (d->vy > 0.0f) {
-                float dy = d->vy * dt;
-                float yOld = d->y;
-                d->y += dy;
-                for (int k = 0; k < S.nroofs; k++) {
-                    Roof *rf = &S.roofs[k];
-                    if (rf->gone || rf->appear < 0.3f) continue;
-                    float top = roof_top(rf);
-                    if (d->x >= roof_x0(rf) && d->x <= roof_x1(rf) && yOld + d->r * 0.6f <= top + 1.0f && d->y + d->r * 0.6f > top) {
-                        rf->water += d->r * d->r;     // runs into the water film
-                        d->alive = 0;
-                        break;
-                    }
-                }
-                if (!d->alive) continue;
-                float xOld = d->x;
-                d->x += (d->drift * 0.25f + S.windEff * 0.55f) * dy + (frand() - 0.5f) * P * 0.5f;
-                // streams meander: they change course more often
-                if (frand() < dt * (strand ? 4.0f : 1.5f)) d->drift = CLAMP(d->drift + (frand() - 0.5f) * (strand ? 0.8f : 0.5f), -0.6f, 0.6f);
-                d->trail += dy;
-                // wipe the whole way it moved this frame, not just where it is
-                // now: fast drops would otherwise leave a row of circles
-                float seg = hypotf(d->x - xOld, d->y - yOld);
-                int ns = MIN(16, 1 + (int)(seg / (d->r * 0.3f)));
-                for (int k = 1; k <= ns; k++) {
-                    float f = (float)k / ns;
-                    add_inst(S.erase, &S.nerase, xOld + (d->x - xOld) * f, yOld + (d->y - yOld) * f, d->r * 0.72f, 0, 0);
-                }
-                // a stream drop lays its stream (nodes) one radius behind itself
-                if (strand) {
-                    float ey = yOld - d->r * 0.9f, len = ey - d->layY;
-                    if (len > 6.0f * d->r || len < -d->r) { d->layX = xOld; d->layY = ey; }   // jumped (merge): start anew
-                    else if (len > 0.0f) {
-                        float rs = d->r * 0.9f;                       // as wide as the drop
-                        int nk = MIN(24, 1 + (int)(len / rs));
-                        // drains in a few seconds; slower when rain keeps feeding it
-                        float T = (2.5f + 4.0f * fmodf(d->seed * 17.3f, 1.0f)) * (1.0f + S.rain);
-                        for (int k = 1; k <= nk; k++) {
-                            float f = (float)k / nk;
-                            lay_node(d->layX + (xOld - d->layX) * f, d->layY + len * f, rs * (0.75f + 0.4f * frand()), T);
-                        }
-                        d->layX = xOld; d->layY = ey;
-                        d->r = sqrtf(MAX(d->r * d->r - 0.01f * d->r * len, 0.0f));
-                    }
-                }
-                absorb_nodes(d);
-                // leaves small drops behind and loses water doing so
-                if (d->trail > d->r * (1.0f + frand() * 1.5f)) {
-                    d->trail = 0.0f;
-                    if (frand() < 0.8f) {
-                        float tr = d->r * (0.12f + 0.25f * frand());
-                        Drop *t = new_drop(d->x + (frand() - 0.5f) * d->r * 0.5f, d->y - d->r * 0.9f, tr);
-                        if (t) t->vy = 0.0f;
-                        d->r = sqrtf(MAX(d->r * d->r - tr * tr * 0.7f, 0.0f));
-                    }
-                }
-                // big drops sometimes break apart; both halves go their own way
-                // real sliding drops stay smallish: big ones tear apart quickly
-                float brk = (d->r - 6.0f * P) / P * 0.25f + d->vy / (P * 400.0f) * 0.4f;
-                if (d->r > 6.0f * P && (frand() < dt * brk || d->r > 10.0f * P)) {
-                    float r2 = d->r * (0.45f + 0.15f * frand());
-                    float side = frand() < 0.5f ? -1.0f : 1.0f;
-                    Drop *h = new_drop(d->x + side * d->r * 0.8f, d->y - d->r * 0.4f, r2);
-                    if (h) {
-                        h->vy = frand() < 0.5f ? 0.0f : d->vy * 0.5f;   // may stop right there
-                        h->drift = CLAMP(side * (0.2f + 0.4f * frand()), -0.6f, 0.6f);
-                        d->drift = CLAMP(-side * 0.2f + d->drift * 0.5f, -0.6f, 0.6f);
-                        d->r = sqrtf(MAX(d->r * d->r - r2 * r2, 0.0f));
-                    }
-                }
-                if (d->budget >= 0.0f) {
-                    d->budget -= dy;
-                    if (d->budget < 0.0f) { d->budget = -1.0f; brake(d); d->stick = 2.0f; }   // short slide over: runs out
-                }
-                if (d->r < 3.5f * P && d->stick <= 0.0f) { brake(d); d->stick = 2.0f; }   // too little water left
-            }
-            float target = CLAMP(d->vy / (P * 260.0f), 0.0f, 0.85f);
-            d->stretch += (target - d->stretch) * MIN(1.0f, dt * 6.0f);
-            float dr = CLAMP(d->drift + S.windEff * 2.2f, -1.5f, 1.5f);
-            d->bend += ((dr * 0.8f) - d->bend) * MIN(1.0f, dt * 4.0f);
-        }
-        if (d->r < 1.0f * P || d->y - d->r * 4.0f > S.H) d->alive = 0;
-    }
-    merge_pass();
-    update_nodes(dt);
-
-    // compact and build the height bumps. Several bumps per drop: they sum
-    // up into one organic water body instead of a perfect circle/teardrop.
-    int n = 0;
-    float tt = (float)S.t;
-    S.moving = 0;
-    for (int i = 0; i < S.ndrops; i++) {
-        if (!S.drops[i].alive) continue;
-        S.drops[n] = S.drops[i];
-        Drop *d = &S.drops[n++];
-        float a = d->seed * 6.2832f;
-        float s2 = fmodf(d->seed * 13.71f, 1.0f), s3 = fmodf(d->seed * 71.37f, 1.0f);
-        d->lobeK *= 1.0f - MIN(1.0f, dt * (0.3f + 0.8f * s3));
-        if (d->vy > 0.0f || d->stretch > 0.15f) {
-            S.moving++;
-            // sliding: rounded head, water dragging behind, wobbling while it moves
-            float mv = MIN(1.0f, d->vy / (P * 40.0f));
-            float wob = sinf(tt * (5.0f + 4.0f * d->seed) + a) * d->r * 0.12f * mv;
-            float dr = CLAMP(d->drift + S.windEff * 2.2f, -1.5f, 1.5f);
-            // head, then a chain of overlapping bumps that merge into one
-            // tapering body. Length, taper, curve and wobble differ per drop.
-            // the bigger it is, the less it is a ball and the more a flowing streak
-            float fl = smoothstep_f(4.0f * P, 9.0f * P, d->r) * d->stretch;
-            // Every drop its own build: head size and lean, how long the
-            // tail is, how fast it thins out, whether it ends in a thread.
-            // Bumps overlap closely so the tail is one body, never beads.
-            float s4 = fmodf(d->seed * 37.13f, 1.0f), s5 = fmodf(d->seed * 5.91f, 1.0f);
-            float hr = d->r * (0.82f + 0.3f * s4) * (1.0f - 0.3f * fl);
-            add_inst(S.big, &S.nbig, d->x + d->bend * d->r * 0.15f * (s5 - 0.5f), d->y, hr,
-                     d->stretch * (0.15f + 0.5f * s3), d->bend * (0.3f + 0.6f * s5));
-            float len = d->r * (0.3f + 2.0f * s3 * s3 + 2.5f * fl) * (0.35f + d->stretch);
-            float endR = 0.12f + 0.35f * s4 * s4;          // thread or stubby end
-            float pw = 0.5f + 1.6f * s2;                    // thins early or late
-            float side = (s5 - 0.5f) * 0.6f;                // tail drawn out to one side a little
-            int nt = (int)CLAMP(len / (d->r * 0.3f * (0.4f + endR)), 2.0f, 12.0f);
-            float sp = len / nt;
-            for (int k = 1; k <= nt; k++) {
-                float f = (float)k / nt;
-                float rk = hr * (0.85f - (0.85f - endR) * powf(f, pw)) * (0.92f + 0.16f * fmodf(s2 * 7.7f + k * 0.29f, 1.0f));
-                float ox = -(dr * 0.4f) * sp * k + (side + (s3 - 0.5f) * 0.5f * f) * sp * k * 0.5f + wob * f;
-                add_inst(S.big, &S.nbig, d->x + ox, d->y - sp * k, rk, d->stretch * 0.25f, d->bend);
-            }
-        } else {
-            add_inst(S.big, &S.nbig, d->x, d->y, d->r, d->stretch, d->bend);
-            // resting drops are never quite round, and no two alike:
-            // 0..2 bulges, each its own size and side, sagging a little
-            if (d->r > 4.0f * P) {
-                int nl = s2 < 0.25f ? 0 : s2 < 0.75f ? 1 : 2;
-                for (int k = 0; k < nl; k++) {
-                    float b = a + k * (2.0f + 2.5f * s3);
-                    float dist = d->r * (0.22f + 0.22f * fmodf(s3 * 3.1f + k * 0.37f, 1.0f));
-                    add_inst(S.big, &S.nbig, d->x + cosf(b) * dist, d->y + sinf(b) * dist * 0.7f + d->r * 0.08f,
-                             d->r * (0.4f + 0.35f * fmodf(s2 * 5.3f + k * 0.61f, 1.0f)), 0.0f, 0.0f);
-                }
-            }
-        }
-        if (d->lobeK > 0.05f && d->r > 3.0f * P)
-            add_inst(S.big, &S.nbig, d->x + cosf(d->lobeA) * d->r * 0.55f * d->lobeK, d->y + sinf(d->lobeA) * d->r * 0.55f * d->lobeK,
-                     d->r * (0.35f + 0.3f * d->lobeK), 0.0f, 0.0f);
-    }
-    S.ndrops = n;
-}
 
 // ------------------------------------------------------------- wallpaper --
 static void load_wallpaper(View *v) {
@@ -1156,10 +678,10 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
             glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
             glBlendEquation(GL_FUNC_ADD);
             glBlendFunc(GL_ONE, GL_ONE);
-            draw_insts(v, S.addD, S.naddD);
+            draw_insts(v, S.sim.addD, S.sim.naddD);
             glUniform1f(glGetUniformLocation(v->progBump, "mode"), 1.0f);
             glBlendEquationSeparate(GL_MIN, GL_MAX);
-            draw_insts(v, S.erase, S.nerase);
+            draw_insts(v, S.sim.erase, S.sim.nerase);
         }
     }
 
@@ -1183,39 +705,39 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     glUniform1f(glGetUniformLocation(v->progBump, "mode"), 0.0f);
     glUniform1f(glGetUniformLocation(v->progBump, "amp"), 1.0f);
     glUniform1f(glGetUniformLocation(v->progBump, "film"), 0.0f);
-    draw_insts(v, S.big, S.nbig);
+    draw_insts(v, S.sim.big, S.sim.nbig);
     // a stream is a thin film, not a row of drops: low and wide, so it
     // doesn't bulge like jelly
     glUniform1f(glGetUniformLocation(v->progBump, "amp"), 0.35f);
     glUniform1f(glGetUniformLocation(v->progBump, "film"), 1.0f);
-    draw_insts(v, S.film, S.nfilm);
+    draw_insts(v, S.sim.film, S.sim.nfilm);
     glDisable(GL_BLEND);
 
     // storm clouds into their small texture
-    if (!v->overlay && S.cLead > -0.5f * S.H) {
+    if (!v->overlay && S.cLead > -0.5f * S.sim.H) {
         glBindFramebuffer(GL_FRAMEBUFFER, v->fboC);
-        glViewport(0, 0, MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        glViewport(0, 0, MAX(S.sim.W / 4, 1), MAX(S.sim.H / 8, 1));
         GLuint pc = v->progCloud;
         glUseProgram(pc);
-        glUniform2f(glGetUniformLocation(pc, "res"), S.W, S.H);
-        glUniform2f(glGetUniformLocation(pc, "csize"), MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        glUniform2f(glGetUniformLocation(pc, "res"), S.sim.W, S.sim.H);
+        glUniform2f(glGetUniformLocation(pc, "csize"), MAX(S.sim.W / 4, 1), MAX(S.sim.H / 8, 1));
         glUniform4f(glGetUniformLocation(pc, "cl"), S.cLead, S.cTrail, (float)S.cdir, S.cDrift);
         glUniform4fv(glGetUniformLocation(pc, "bolt"), 1, S.bolt);
         glUniform1f(glGetUniformLocation(pc, "cover"), S.cover);
-        glUniform1f(glGetUniformLocation(pc, "t"), (float)fmod(S.t, 10000.0));
+        glUniform1f(glGetUniformLocation(pc, "t"), (float)fmod(S.sim.t, 10000.0));
         fullquad(v);
     }
 
     // final pass to the window
     gtk_gl_area_attach_buffers(area);
-    glViewport(0, 0, S.W, S.H);
+    glViewport(0, 0, S.sim.W, S.sim.H);
     GLuint p = v->progFinal;
     glUseProgram(p);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, v->texH);
     glUniform1i(glGetUniformLocation(p, "texH"), 0);
-    glUniform2f(glGetUniformLocation(p, "res"), S.W, S.H);
-    glUniform1f(glGetUniformLocation(p, "px"), S.px);
+    glUniform2f(glGetUniformLocation(p, "res"), S.sim.W, S.sim.H);
+    glUniform1f(glGetUniformLocation(p, "px"), S.sim.px);
     glUniform1f(glGetUniformLocation(p, "flash"), S.flashShown);
     if (!v->overlay) {
         glActiveTexture(GL_TEXTURE1);
@@ -1225,9 +747,9 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform4fv(glGetUniformLocation(p, "mon"), 4, S.mon);
         glUniform1i(glGetUniformLocation(p, "nmon"), S.nmon);
         glUniform1f(glGetUniformLocation(p, "fog"), S.fogShown);
-        glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.t, 10000.0));
-        glUniform1f(glGetUniformLocation(p, "rain"), S.rain + 2.0f * S.rain * S.rain);
-        glUniform1f(glGetUniformLocation(p, "slant"), -S.windEff * 0.6f);
+        glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.sim.t, 10000.0));
+        glUniform1f(glGetUniformLocation(p, "rain"), S.sim.rain + 2.0f * S.sim.rain * S.sim.rain);
+        glUniform1f(glGetUniformLocation(p, "slant"), -S.sim.windEff * 0.6f);
         glUniform4f(glGetUniformLocation(p, "cl"), S.cLead, S.cTrail, (float)S.cdir, S.cDrift);
         glUniform1f(glGetUniformLocation(p, "cover"), S.cover);
         glUniform4fv(glGetUniformLocation(p, "bolt"), 1, S.bolt);
@@ -1244,8 +766,8 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
     } else {
         float rr[MAX_ROOFS * 4], ra[MAX_ROOFS];
         int n = 0;
-        for (int i = 0; i < S.nroofs && n < MAX_ROOFS; i++, n++) {
-            Roof *r = &S.roofs[i];
+        for (int i = 0; i < S.sim.nroofs && n < MAX_ROOFS; i++, n++) {
+            Roof *r = &S.sim.roofs[i];
             rr[n * 4] = r->x; rr[n * 4 + 1] = r->y; rr[n * 4 + 2] = r->w; rr[n * 4 + 3] = r->h;
             float a = CLAMP(r->appear, 0.0f, 1.0f);
             ra[n] = 1.0f - (1.0f - a) * (1.0f - a) * (1.0f - a);   // ease out
@@ -1255,22 +777,22 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
         glUniform1i(glGetUniformLocation(p, "nroofs"), n);
         float rx[MAX_ROOFS * 4] = { 0 };
         for (int i = 0; i < n; i++) {
-            Roof *r = &S.roofs[i];
-            rx[i * 4] = roof_film(r);
+            Roof *r = &S.sim.roofs[i];
+            rx[i * 4] = rain_roof_film(&S.sim, r);
             rx[i * 4 + 1] = r->wet[0];
             rx[i * 4 + 2] = r->wet[1];
         }
         glUniform4fv(glGetUniformLocation(p, "roofX"), MAX(n, 1), rx);
         float rf2[MAX_ROOFS * 2] = { 0 };
-        for (int i = 0; i < n; i++) { rf2[i * 2] = S.roofs[i].front[0]; rf2[i * 2 + 1] = S.roofs[i].front[1]; }
+        for (int i = 0; i < n; i++) { rf2[i * 2] = S.sim.roofs[i].front[0]; rf2[i * 2 + 1] = S.sim.roofs[i].front[1]; }
         glUniform2fv(glGetUniformLocation(p, "roofF"), MAX(n, 1), rf2);
         float rz[MAX_ROOFS] = { 0 };
-        for (int i = 0; i < n; i++) rz[i] = (float)S.roofs[i].z;
+        for (int i = 0; i < n; i++) rz[i] = (float)S.sim.roofs[i].z;
         glUniform1fv(glGetUniformLocation(p, "roofZ"), MAX(n, 1), rz);
-        glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.t, 10000.0));
-        glUniform1f(glGetUniformLocation(p, "wind"), S.windEff);
-        glUniform4fv(glGetUniformLocation(p, "wins"), MAX(S.nwins, 1), S.wins);
-        glUniform1i(glGetUniformLocation(p, "nwins"), S.nwins);
+        glUniform1f(glGetUniformLocation(p, "t"), (float)fmod(S.sim.t, 10000.0));
+        glUniform1f(glGetUniformLocation(p, "wind"), S.sim.windEff);
+        glUniform4fv(glGetUniformLocation(p, "wins"), MAX(S.sim.nwins, 1), S.sim.wins);
+        glUniform1i(glGetUniformLocation(p, "nwins"), S.sim.nwins);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
     }
@@ -1315,7 +837,7 @@ static void on_realize(GtkGLArea *area, gpointer data) {
     make_target(&v->texH, &v->fboH, S.hw, S.hh);
     if (!v->overlay) {
         make_target(&v->texD, &v->fboD, S.hw, S.hh);
-        make_target(&v->texC, &v->fboC, MAX(S.W / 4, 1), MAX(S.H / 8, 1));
+        make_target(&v->texC, &v->fboC, MAX(S.sim.W / 4, 1), MAX(S.sim.H / 8, 1));
         v->progCloud = program(VS_QUAD, FS_CLOUD);
         load_wallpaper(v);
     }
@@ -1326,16 +848,16 @@ static void on_realize(GtkGLArea *area, gpointer data) {
 // Roofs only while it rains: they come out with the rain and fold away a
 // minute after it stopped, once their water has run off.
 static void update_roofs(float dt) {
-    S.dryT = S.rain > 0.005f ? 0.0f : S.dryT + dt;
+    S.dryT = S.sim.rain > 0.005f ? 0.0f : S.dryT + dt;
     int n = 0;
-    for (int i = 0; i < S.nroofs; i++) {
-        Roof *r = &S.roofs[i];
-        int show = !r->gone && (S.dryT < 60.0f || roof_film(r) > 0.05f || r->wet[0] > 0.02f || r->wet[1] > 0.02f);
+    for (int i = 0; i < S.sim.nroofs; i++) {
+        Roof *r = &S.sim.roofs[i];
+        int show = !r->gone && (S.dryT < 60.0f || rain_roof_film(&S.sim, r) > 0.05f || r->wet[0] > 0.02f || r->wet[1] > 0.02f);
         r->appear = CLAMP(r->appear + (show ? 2.5f : -4.0f) * dt, 0.0f, 1.0f);
         if (r->gone && r->appear <= 0.0f) continue;
-        S.roofs[n++] = *r;
+        S.sim.roofs[n++] = *r;
     }
-    S.nroofs = n;
+    S.sim.nroofs = n;
 }
 
 // Storm clouds come in with the wind: the front crosses the screen in about
@@ -1344,9 +866,9 @@ static void update_roofs(float dt) {
 static void restart_timer(void);
 
 static void update_clouds(float dt) {
-    float off = -0.6f * S.H, far = S.W + 0.6f * S.H;
+    float off = -0.6f * S.sim.H, far = S.sim.W + 0.6f * S.sim.H;
     float fast = (far - off) / 150.0f;
-    float slow = S.px * (6.0f + 14.0f * fabsf(S.windEff));
+    float slow = S.sim.px * (6.0f + 14.0f * fabsf(S.sim.windEff));
     if (S.storm && S.cTrail > -1e5f) {          // storm back while they were leaving: they return
         S.cTrail -= fast * dt; S.cDrift += slow * dt;
         if (S.cTrail <= off) S.cTrail = -1e6f;
@@ -1359,8 +881,8 @@ static void update_clouds(float dt) {
         if (S.cTrail >= far) S.cLead = S.cTrail = off - 1.0f;
     } else if (S.cLead > off) S.cDrift += slow * dt;
     if (S.cDrift > 1e5f) S.cDrift -= 1e5f;
-    float l = MIN(S.cLead, (float)S.W), tr = MAX(S.cTrail, 0.0f);
-    S.cover = S.cLead > off ? CLAMP((l - tr) / S.W, 0.0f, 1.0f) : 0.0f;
+    float l = MIN(S.cLead, (float)S.sim.W), tr = MAX(S.cTrail, 0.0f);
+    S.cover = S.cLead > off ? CLAMP((l - tr) / S.sim.W, 0.0f, 1.0f) : 0.0f;
     S.bolt[2] += dt;
 }
 
@@ -1438,12 +960,12 @@ static void update_ambi(float dt) {
     // video detection runs ~6x/s (its thresholds are tuned to that); the
     // colours of a glowing window are grabbed every frame so the light keeps
     // up with the picture
-    int detect = S.ambiOn && S.t - ambLast > 0.16;
-    if (detect) ambLast = S.t;
+    int detect = S.ambiOn && S.sim.t - ambLast > 0.16;
+    if (detect) ambLast = S.sim.t;
     float follow = 1.0f - expf(-dt / 0.1f);
-    for (int i = 0; i < S.nwins; i++) {
+    for (int i = 0; i < S.sim.nwins; i++) {
         Ambi *a = &amb[i];
-        float *wr = &S.wins[i * 4];
+        float *wr = &S.sim.wins[i * 4];
         unsigned char cur[TW * TH * 3];
         if (!S.ambiOn) a->live = 0.0f;
         else if ((detect || a->live > 0.0f) && wr[2] >= 320.0f && wr[3] >= 200.0f) {
@@ -1495,14 +1017,14 @@ static void update_ambi(float dt) {
     int first = -1;
     for (int pick = 0; pick < 2; pick++) {
         int best = -1;
-        for (int i = 0; i < S.nwins; i++)
+        for (int i = 0; i < S.sim.nwins; i++)
             if (i != first && amb[i].shown > 0.01f && (best < 0 || amb[i].shown > amb[best].shown))
                 best = i;
         if (best < 0) break;
         first = best;
         int n = S.ambN++;
         Ambi *a = &amb[best];
-        memcpy(&S.ambR[n * 4], &S.wins[best * 4], 4 * sizeof(float));
+        memcpy(&S.ambR[n * 4], &S.sim.wins[best * 4], 4 * sizeof(float));
         memcpy(&S.ambC[n * 96], a->col, sizeof a->col);
         memcpy(&S.ambA[n * 3], a->avg, sizeof a->avg);
         S.ambL[n] = a->shown;
@@ -1517,15 +1039,15 @@ static unsigned fnv(unsigned h, const void *p, size_t n) {
 }
 static unsigned overlay_sig(void) {
     unsigned h = 2166136261u;
-    h = fnv(h, S.big, S.nbig * sizeof(Inst));
-    h = fnv(h, S.film, S.nfilm * sizeof(Inst));
+    h = fnv(h, S.sim.big, S.sim.nbig * sizeof(Inst));
+    h = fnv(h, S.sim.film, S.sim.nfilm * sizeof(Inst));
     h = fnv(h, &S.flashShown, sizeof S.flashShown);
-    h = fnv(h, S.wins, S.nwins * 4 * sizeof(float));
-    for (int i = 0; i < S.nroofs; i++) {
-        Roof *r = &S.roofs[i];
+    h = fnv(h, S.sim.wins, S.sim.nwins * 4 * sizeof(float));
+    for (int i = 0; i < S.sim.nroofs; i++) {
+        Roof *r = &S.sim.roofs[i];
         h = fnv(h, r, sizeof *r);
-        if (r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f)
-            h = fnv(h, &S.t, sizeof S.t);      // water running off it: moves every frame
+        if (r->wet[0] > 0.01f || r->wet[1] > 0.01f || rain_roof_film(&S.sim, r) > 0.02f)
+            h = fnv(h, &S.sim.t, sizeof S.sim.t);      // water running off it: moves every frame
     }
     return h;
 }
@@ -1537,17 +1059,18 @@ static gboolean tick(gpointer d) {
     if (dt > 0.1f) dt = 0.1f;
     if (S.paused && S.flashT <= 0.0f) return G_SOURCE_CONTINUE;
     if (!S.paused) {
-        S.t += dt;
+        S.sim.t += dt;
         // gusts: wind swells and drops back, a little different every time
-        float tt = (float)S.t;
+        float tt = (float)S.sim.t;
         float g = 0.5f * sinf(tt * 0.37f) + 0.3f * sinf(tt * 1.13f + 1.0f) + 0.2f * sinf(tt * 2.9f + 2.0f);
-        S.windEff = S.wind * (1.0f + S.gust * 0.7f * g);
+        S.sim.windEff = S.wind * (1.0f + S.gust * 0.7f * g);
         update_roofs(dt);
         update_clouds(dt);
         update_ambi(dt);
         S.fogShown += (S.fog - S.fogShown) * MIN(1.0f, dt * 1.2f);
         for (int i = 0; i < 4; i++) S.lightShown[i] += (S.light[i] - S.lightShown[i]) * MIN(1.0f, dt * 0.25f);
-        simulate(dt);
+        S.sim.sun = S.lightShown[2];
+        rain_simulate(&S.sim, dt);
         S.simFrame++;
     }
     if (S.flashT > 0.0f) {
@@ -1564,12 +1087,12 @@ static gboolean tick(gpointer d) {
     // window below it, so above 20 fps it is drawn every second frame only.
     // When nothing moves (no rain, nothing sliding, no clouds, flashes, fades,
     // flowing roofs) the whole thing idles at 4 fps.
-    int busy = S.rain > 0.004f || S.moving > 0 || S.cLead > -0.6f * S.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f || S.nnodes > 0 || S.ambN > 0
+    int busy = S.sim.rain > 0.004f || S.sim.moving > 0 || S.cLead > -0.6f * S.sim.H || S.bolt[2] < 1.5f || S.flashT > 0.0f || S.flashShown > 0.0f || S.sim.nnodes > 0 || S.ambN > 0
         || fabsf(S.fog - S.fogShown) > 0.003f;
     for (int i = 0; i < 4; i++) busy |= fabsf(S.light[i] - S.lightShown[i]) > 0.003f;
-    for (int i = 0; i < S.nroofs; i++) {
-        Roof *r = &S.roofs[i];
-        busy |= r->gone || (r->appear > 0.0f && r->appear < 1.0f) || r->wet[0] > 0.01f || r->wet[1] > 0.01f || roof_film(r) > 0.02f;
+    for (int i = 0; i < S.sim.nroofs; i++) {
+        Roof *r = &S.sim.roofs[i];
+        busy |= r->gone || (r->appear > 0.0f && r->appear < 1.0f) || r->wet[0] > 0.01f || r->wet[1] > 0.01f || rain_roof_film(&S.sim, r) > 0.02f;
     }
     S.idleT = busy ? 0.0f : S.idleT + dt;
     int want = S.idleT > 2.0f ? 4 : S.fps;
@@ -1602,20 +1125,20 @@ static void wake(void) {
 }
 
 static void parse_wins(char **tok) {
-    float old[MAX_WINS * 4]; int oldn = S.nwins;
-    memcpy(old, S.wins, sizeof old);
+    float old[MAX_WINS * 4]; int oldn = S.sim.nwins;
+    memcpy(old, S.sim.wins, sizeof old);
     int n = MIN(atoi(tok[1] ? tok[1] : "0"), MAX_WINS);
     int k = 2;
-    S.nwins = 0;
+    S.sim.nwins = 0;
     for (int i = 0; i < n; i++, k += 4) {
         if (!tok[k] || !tok[k + 1] || !tok[k + 2] || !tok[k + 3]) break;
-        for (int j = 0; j < 4; j++) S.wins[i * 4 + j] = (float)g_ascii_strtod(tok[k + j], NULL);
-        S.nwins++;
+        for (int j = 0; j < 4; j++) S.sim.wins[i * 4 + j] = (float)g_ascii_strtod(tok[k + j], NULL);
+        S.sim.nwins++;
     }
     // ambilight state follows its window (moved or resized a little)
     int used[MAX_WINS] = { 0 };
-    for (int i = 0; i < S.nwins; i++) {
-        float *w = &S.wins[i * 4];
+    for (int i = 0; i < S.sim.nwins; i++) {
+        float *w = &S.sim.wins[i * 4];
         int best = -1; float bs = 1e9f;
         for (int j = 0; j < oldn; j++) {
             float *o = &old[j * 4];
@@ -1626,21 +1149,21 @@ static void parse_wins(char **tok) {
         else memset(&ambTmp[i], 0, sizeof ambTmp[i]);
     }
     memcpy(amb, ambTmp, sizeof amb);
-    if (oldn != S.nwins || memcmp(old, S.wins, sizeof old)) wake();   // a window moved: the overlay follows
+    if (oldn != S.sim.nwins || memcmp(old, S.sim.wins, sizeof old)) wake();   // a window moved: the overlay follows
 }
 
 static void parse_roofs(char **tok) {
     int n = MIN(atoi(tok[1] ? tok[1] : "0"), MAX_ROOFS);
-    for (int i = 0; i < S.nroofs; i++) S.roofs[i].gone = 1;   // whatever isn't listed retracts
+    for (int i = 0; i < S.sim.nroofs; i++) S.sim.roofs[i].gone = 1;   // whatever isn't listed retracts
     int k = 2;
     for (int i = 0; i < n; i++, k += 6) {
         if (!tok[k] || !tok[k + 1] || !tok[k + 2] || !tok[k + 3] || !tok[k + 4] || !tok[k + 5]) break;
         int id = atoi(tok[k]);
         Roof *r = NULL;
-        for (int j = 0; j < S.nroofs; j++) if (S.roofs[j].id == id) r = &S.roofs[j];
+        for (int j = 0; j < S.sim.nroofs; j++) if (S.sim.roofs[j].id == id) r = &S.sim.roofs[j];
         if (!r) {
-            if (S.nroofs >= MAX_ROOFS) continue;
-            r = &S.roofs[S.nroofs++];
+            if (S.sim.nroofs >= MAX_ROOFS) continue;
+            r = &S.sim.roofs[S.sim.nroofs++];
             memset(r, 0, sizeof *r);
             r->id = id;
             wake();
@@ -1666,17 +1189,17 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     g_strstrip(line);
     char **tok = g_strsplit(line, " ", -1);
     if (tok[0] && !strcmp(tok[0], "CFG") && g_strv_length(tok) >= 6) {
-        S.rain = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 2.0f);
-        S.speed = MAX((float)g_ascii_strtod(tok[2], NULL), 0.05f);
+        S.sim.rain = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 2.0f);
+        S.sim.speed = MAX((float)g_ascii_strtod(tok[2], NULL), 0.05f);
         S.fog = CLAMP((float)g_ascii_strtod(tok[3], NULL), 0.0f, 1.0f);
         if (S.fogShown < 0.0f) S.fogShown = S.fog;
         int f = atoi(tok[4]);
-        S.px = MAX((float)g_ascii_strtod(tok[5], NULL), 1.0f);
+        S.sim.px = MAX((float)g_ascii_strtod(tok[5], NULL), 1.0f);
         if (tok[6]) S.wind = CLAMP((float)g_ascii_strtod(tok[6], NULL), -1.0f, 1.0f);
         if (tok[6] && tok[7]) S.gust = CLAMP((float)g_ascii_strtod(tok[7], NULL), 0.0f, 1.0f);
         if (f != S.fps) {
             S.fps = f; S.curFps = f; S.idleT = 0.0f; restart_timer();
-            g_printerr("rainglass: rain=%.2f speed=%.2f fog=%.2f fps=%d wind=%.2f\n", S.rain, S.speed, S.fog, S.fps, S.wind);
+            g_printerr("rainglass: rain=%.2f speed=%.2f fog=%.2f fps=%d wind=%.2f\n", S.sim.rain, S.sim.speed, S.fog, S.fps, S.wind);
         }
     } else if (tok[0] && !strcmp(tok[0], "PAUSE") && tok[1]) {
         S.paused = atoi(tok[1]) != 0;
@@ -1688,16 +1211,16 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
         wake();
     } else if (tok[0] && !strcmp(tok[0], "STORM") && tok[1]) {
         int on = atoi(tok[1]) != 0;
-        if (atoi(tok[1]) == 2) { S.cLead = tok[2] && tok[3] ? (float)g_ascii_strtod(tok[3], NULL) : S.W + 0.6f * S.H; S.cTrail = -1e6f; }   // test: front at px
+        if (atoi(tok[1]) == 2) { S.cLead = tok[2] && tok[3] ? (float)g_ascii_strtod(tok[3], NULL) : S.sim.W + 0.6f * S.sim.H; S.cTrail = -1e6f; }   // test: front at px
         int dir = tok[2] && atoi(tok[2]) < 0 ? -1 : 1;
-        if (on && !S.storm && S.cLead <= -0.5f * S.H) S.cdir = dir;   // new clouds: from the wind's side
+        if (on && !S.storm && S.cLead <= -0.5f * S.sim.H) S.cdir = dir;   // new clouds: from the wind's side
         S.storm = on;
     } else if (tok[0] && !strcmp(tok[0], "BOLT") && tok[1]) {
         float s = CLAMP((float)g_ascii_strtod(tok[1], NULL), 0.0f, 1.0f);
         // somewhere under the clouds, not right at their ragged front
-        float a = MAX(S.cTrail, 0.0f) + 0.1f * S.W, b = MIN(S.cLead, (float)S.W) - 0.15f * S.W;
-        float u = b > a ? a + frand() * (b - a) : CLAMP(S.cLead - 0.3f * S.H, 0.0f, (float)S.W);
-        S.bolt[0] = S.cdir > 0 ? u : S.W - u;
+        float a = MAX(S.cTrail, 0.0f) + 0.1f * S.sim.W, b = MIN(S.cLead, (float)S.sim.W) - 0.15f * S.sim.W;
+        float u = b > a ? a + frand() * (b - a) : CLAMP(S.cLead - 0.3f * S.sim.H, 0.0f, (float)S.sim.W);
+        S.bolt[0] = S.cdir > 0 ? u : S.sim.W - u;
         int vis = tok[2] ? atoi(tok[2]) : frand() < 0.45f + 0.5f * s;
         if (tok[2] && tok[3]) { S.bolt[0] = (float)g_ascii_strtod(tok[3], NULL); b = a + 1.0f; }   // test: at this x
         S.bolt[1] = floorf(frand() * 997.0f);
@@ -1794,7 +1317,7 @@ int main(int argc, char **argv) {
     S.cdir = 1; S.cLead = S.cTrail = -1e6f; S.bolt[2] = 99.0f;
     S.fogShown = -1.0f;
     S.light[0] = S.lightShown[0] = 1.0f;
-    S.rain = 0.6f; S.speed = 1.0f; S.fog = 0.5f; S.fps = 30; S.px = 2.0f;
+    S.sim.rain = 0.6f; S.sim.speed = 1.0f; S.fog = 0.5f; S.fps = 30; S.sim.px = 2.0f;
     gboolean above = argc > 1 && !strcmp(argv[1], "--above");
 
     GdkDisplay *disp = gdk_display_get_default();
@@ -1813,8 +1336,8 @@ int main(int argc, char **argv) {
         S.mon[i * 4 + 0] = (r.x - all.x) * S.scale; S.mon[i * 4 + 1] = (r.y - all.y) * S.scale;
         S.mon[i * 4 + 2] = r.width * S.scale;      S.mon[i * 4 + 3] = r.height * S.scale;
     }
-    S.W = all.width * S.scale; S.H = all.height * S.scale;
-    S.hw = S.W / 2; S.hh = S.H / 2;
+    S.sim.W = all.width * S.scale; S.sim.H = all.height * S.scale;
+    S.hw = S.sim.W / 2; S.hh = S.sim.H / 2;
 
     S.bgSettings = g_settings_new("org.cinnamon.desktop.background");
     g_signal_connect(S.bgSettings, "changed::picture-uri", G_CALLBACK(on_wall_changed), NULL);
