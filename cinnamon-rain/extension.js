@@ -877,8 +877,9 @@ class SoundEngine {
         } catch (e) {
             global.logError(e);
         }
-        // no sound (and no thunder) while the weather is dry
-        if (c.active && (c.effect === "rain" || c.effect === "physics") && c.soundOn && c.rainNow > 0.02)
+        // no sound (and no thunder) while the weather is dry, unless the wind blows
+        let audible = c.rainNow > 0.02 || (c.soundWind && Math.abs(c.windNow) > 0.03);
+        if (c.active && (c.effect === "rain" || c.effect === "physics") && c.soundOn && audible)
             this._start();
         else
             this.stop();
