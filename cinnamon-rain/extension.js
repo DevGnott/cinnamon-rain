@@ -127,7 +127,9 @@ class Controller {
             return GLib.SOURCE_CONTINUE;
         });
         this.settings.bind("rain-speed", "rainSpeed", live);
-        this.settings.bind("fog", "fog", () => { mine("fog"); live(); });
+        // the slider sets how fogged the pane is right now; rain and drying
+        // carry on from there (fogNow = 1.5 * fog * wet)
+        this.settings.bind("fog", "fog", () => { mine("fog"); if (this._wx) this._wx.wet = 1 / 1.5; live(); });
         this.settings.bind("fps", "fps", visual);
         this.settings.bind("pause-mode", "pauseMode", () => { if (this._effect) this._effect.onFullscreenChanged(); });
         this.settings.bind("lightning", "lightning", null);
@@ -704,12 +706,12 @@ class PhysicsRain {
                     return GLib.SOURCE_REMOVE;
                 });
         });
-        // over all windows: tell it where windows and roofs are, a few times a second
-        if (this._above)
-            this._winTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                this._sendWindows();
-                return GLib.SOURCE_CONTINUE;
-            });
+        // where windows (and, over all windows, roofs) are, a few times a
+        // second: the overlay needs them, Ambilight in both layers
+        this._winTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            this._sendWindows();
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     _keepLow() {
@@ -722,6 +724,8 @@ class PhysicsRain {
     }
 
     _sendWindows() {
+        if (!this._above && !this._ctl.ambilight)
+            return;
         let ws = global.workspace_manager.get_active_workspace();
         let wins = [], xids = [], roofs = [], alive = new Set(), cand = [];
         for (let a of global.get_window_actors()) {
@@ -750,7 +754,7 @@ class PhysicsRain {
         // window in front of it covers them.
         let base = Math.max(0, cand.length - 16);
         cand.forEach((c, i) => {
-            if (c.on)
+            if (c.on && this._above)
                 roofs.push(c.id + " " + c.r.x + " " + c.r.y + " " + c.r.width + " " + c.r.height + " " + (i - base));
         });
         // forget roofs of windows that were closed
